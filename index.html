@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#0f766e">
+<!-- 🔒 أمان: سياسة محتوى صارمة — لا تُحمّل سكربتات أو اتصالات إلا من Firebase/Google والمصادر المحددة فقط -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.gstatic.com https://*.firebaseio.com https://cdn.sheetjs.com https://www.google.com https://www.recaptcha.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://*.firebaseio.com wss://*.firebaseio.com https://*.googleapis.com https://www.google.com; frame-src https://trakem.firebaseapp.com https://www.google.com https://recaptcha.google.com https://www.recaptcha.net; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'; manifest-src 'self'">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="X-Content-Type-Options" content="nosniff">
+<meta name="robots" content="noindex,nofollow">
+<!-- 🔒 منع تضمين البرنامج داخل صفحة أخرى (Clickjacking) -->
+<style id="antiframe">html{display:none!important}</style>
+<script>if(window.top===window.self){document.getElementById('antiframe').remove()}else{try{window.top.location=window.self.location}catch(e){}}</script>
 <title>مخزن الترقيمات</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
@@ -331,8 +339,18 @@ const FIREBASE_CONFIG = {
 };
 const ACCOUNT_DOMAIN = 'tarqeem.app';     /* اسم المستخدم machine1 ⇐ البريد machine1@tarqeem.app */
 const FB_VERSION = '10.12.5';
+/* 🔒 App Check (اختياري لكن موصى به جداً): يمنع أي حد يستخدم مفتاح المشروع من خارج موقعك.
+   Firebase Console ← App Check ← سجّل تطبيق الويب بـ reCAPTCHA v3 ← الصق مفتاح الموقع (site key) هنا، ثم فعّل Enforce لقاعدة البيانات. */
+const APPCHECK_SITE_KEY = '';
 const CLOUD = !!(FIREBASE_CONFIG.apiKey && FIREBASE_CONFIG.databaseURL);
 let FB=null, CLOUD_READY=false, CLOUD_ERR='', ONLINE=false, NAV_AFTER=false, RAF=0;
+
+/* ============== 🔒 إعدادات الأمان ============== */
+const IDLE_MIN=20;                 /* خروج تلقائي بعد 20 دقيقة بدون نشاط */
+const LOGIN_MAX_TRIES=5;           /* بعد 5 محاولات خاطئة يتقفل الدخول مؤقتاً (يتضاعف مع التكرار) */
+const PBKDF2_IT=310000;            /* قوة تشفير كلمات السر محلياً */
+const MAX_IMPORT_BYTES=15*1024*1024;
+const LOCK_KEY='tarqeem_login_lock_v1';
 
 /* ============== أدوات ============== */
 const $=(s,r=document)=>r.querySelector(s);
@@ -352,6 +370,49 @@ function parseNum(v){
   if(s==='')return 0;
   return /^\d+$/.test(s)?Number(s):NaN;
 }
+/* ============== 🔒 تنقية البيانات ==============
+   كل بيانات تيجي من السحابة أو من ملف أو من تخزين المتصفح بتتفلتر هنا بشكل صارم قبل ما تتعرض أو تتكتب،
+   فلو حد كتب بيانات خبيثة مباشرة (أو ملف نسخة متلاعب فيه) ما تقدرش تنفّذ كود داخل البرنامج. */
+const ID_RE=/^[A-Za-z0-9_-]{1,64}$/, DATE_RE=/^\d{4}-\d{2}-\d{2}$/;
+const sStr=(v,n)=>(v==null?'':String(v)).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g,'').slice(0,n);
+const sInt=(v,max)=>{const n=Number(v);return Number.isInteger(n)&&n>=0&&n<=max?n:0};
+function cleanOrder(o){
+  if(!o||typeof o!=='object')return null;
+  const id=String(o.id==null?'':o.id),m=Number(o.machine);
+  if(!ID_RE.test(id)||!MACHINES.includes(m))return null;
+  const r={id,machine:m,number:sStr(o.number,40),denom:sStr(o.denom,60),notes:sStr(o.notes,1000),og:sInt(o.og,MAXQ),ob:sInt(o.ob,MAXQ),modified:sStr(o.modified,40)};
+  if(o.qty!=null){const q=sInt(o.qty,MAXQ);if(q>0)r.qty=q}
+  return r;
+}
+function cleanEntry(e){
+  if(!e||typeof e!=='object')return null;
+  const id=String(e.id==null?'':e.id),order=String(e.order==null?'':e.order),date=String(e.date||'');
+  if(!ID_RE.test(id)||!ID_RE.test(order)||!DATE_RE.test(date))return null;
+  const r={id,order,date,g:sInt(e.g,MAXQ),b:sInt(e.b,MAXQ),dg:sInt(e.dg,MAXQ),db:sInt(e.db,MAXQ),note:sStr(e.note,500),by:sStr(e.by,80),ts:sStr(e.ts,40)};
+  const m=Number(e.m);if(MACHINES.includes(m))r.m=m;
+  if(e.uid!=null&&ID_RE.test(String(e.uid)))r.uid=String(e.uid);
+  return r;
+}
+function cleanAudit(a){
+  if(!a||typeof a!=='object')return null;
+  const id=String(a.id==null?'':a.id);if(!ID_RE.test(id))return null;
+  const r={id,ts:sStr(a.ts,40),by:sStr(a.by,80),act:sStr(a.act,80),txt:sStr(a.txt,2000)};
+  if(a.uid!=null&&ID_RE.test(String(a.uid)))r.uid=String(a.uid);
+  if(a.localOnly){r.localOnly=true;r.error=sStr(a.error,200)}
+  return r;
+}
+function cleanProfile(p){
+  if(!p||typeof p!=='object'||!ID_RE.test(String(p.id||'')))return null;
+  const role=p.role==='admin'?'admin':Number(p.role);
+  if(role!=='admin'&&!MACHINES.includes(role))return null;
+  return {id:String(p.id),user:sStr(p.user,30).toLowerCase(),displayName:sStr(p.displayName,60),role,active:p.active!==false};
+}
+const cleanList=(a,f)=>Array.isArray(a)?a.map(f).filter(Boolean):[];
+/* ============== 🔒 قفل الدخول بعد المحاولات الخاطئة ============== */
+function lockGet(){try{const v=JSON.parse(localStorage.getItem(LOCK_KEY)||'{}');return {n:Number(v.n)||0,until:Number(v.until)||0}}catch(e){return {n:0,until:0}}}
+function lockSet(v){try{v?localStorage.setItem(LOCK_KEY,JSON.stringify(v)):localStorage.removeItem(LOCK_KEY)}catch(e){}}
+function lockLeft(){const l=lockGet();return Math.max(0,Math.ceil((l.until-Date.now())/1000))}
+function lockFail(){const l=lockGet();l.n++;if(l.n>=LOGIN_MAX_TRIES)l.until=Date.now()+Math.min(15*60,30*Math.pow(2,l.n-LOGIN_MAX_TRIES))*1000;lockSet(l)}
 function compact(n){
   n=Math.round(n);
   if(n>=1e6)return (n/1e6).toFixed(2).replace(/\.?0+$/,'')+'M';
@@ -396,7 +457,9 @@ function seed(){
 function loadDB(){
   try{
     const s=localStorage.getItem(LS_KEY);
-    if(s){const d=JSON.parse(s);if(d&&Array.isArray(d.orders)&&Array.isArray(d.entries)&&d.users)return d}
+    if(s){const d=JSON.parse(s);if(d&&Array.isArray(d.orders)&&Array.isArray(d.entries)&&d.users&&typeof d.users==='object'){
+      d.orders=cleanList(d.orders,cleanOrder);d.entries=cleanList(d.entries,cleanEntry);d.audit=cleanList(d.audit,cleanAudit);
+      return d}}
   }catch(e){MEMORY_ONLY=true}
   return seed();
 }
@@ -417,18 +480,19 @@ const cloudOrderTouch=o=>{if(CLOUD&&FB)cw(()=>FB.update(FB.ref(FB.db,'orders/'+o
 const cloudEntry=e=>{if(CLOUD&&FB)cw(()=>FB.set(FB.ref(FB.db,'entries/'+e.id),plain(e)))};
 const cloudDelEntry=id=>{if(CLOUD&&FB)cw(()=>FB.remove(FB.ref(FB.db,'entries/'+id)))};
 function withM(e){if(e.m==null){const o=DB.orders.find(x=>x.id===e.order);if(o)return {...e,m:o.machine}}return e}
-const toArr=s=>{const v=s.val();return v?Object.keys(v).map(k=>({...v[k],id:v[k].id||k})):[]};
+const toArr=s=>{const v=s.val();return v&&typeof v==='object'?Object.keys(v).filter(k=>v[k]&&typeof v[k]==='object').map(k=>({...v[k],id:v[k].id||k})):[]};
 function sched(){if(RAF)return;RAF=requestAnimationFrame(()=>{RAF=0;render(true)})}
 let AUTH_TK=0;
 async function onAuth(user){
   const tk=++AUTH_TK;
-  auditStop();profStop();
+  auditStop();profStop();dataStop();
   if(!user){setSession(null);EDITING=null;if(VIEW==='settings')VIEW='dash';render(true);return}
   const R=await resolveRole(user);
   if(tk!==AUTH_TK)return;
   if(R.role==null){cw(()=>FB.signOut(FB.auth));toast(R.off?'هذا الحساب معطّل':'هذا الحساب غير مصرّح له بالبرنامج','err');return}
   const role=R.role;
-  setSession({role,displayName:R.displayName||''});
+  setSession({role,displayName:sStr(R.displayName,60)});
+  idleTouch();dataListen();
   auditLog('تسجيل دخول','دخول المستخدم '+whoName());
   if(role==='admin'){auditListen();profListen()}
   if(NAV_AFTER){NAV_AFTER=false;if(role!=='admin')VIEW=role;}
@@ -440,6 +504,7 @@ async function initCloud(){
     const base='https://www.gstatic.com/firebasejs/'+FB_VERSION+'/';
     const [A,D,U]=await Promise.all([import(base+'firebase-app.js'),import(base+'firebase-database.js'),import(base+'firebase-auth.js')]);
     const app=A.initializeApp(FIREBASE_CONFIG);
+    await appCheckOn(app);
     /* تخزين الدخول بترتيب احتياطي: لو المتصفح/المعاينة بتمنع التخزين ينزل للذاكرة بدل ما يتعلق */
     let authInst;
     try{authInst=U.initializeAuth(app,{persistence:[U.indexedDBLocalPersistence,U.browserLocalPersistence,U.inMemoryPersistence]})}
@@ -447,14 +512,35 @@ async function initCloud(){
     FB={db:D.getDatabase(app),auth:authInst,ref:D.ref,set:D.set,update:D.update,remove:D.remove,
         signInWithEmailAndPassword:U.signInWithEmailAndPassword,signOut:U.signOut,
         onValue:D.onValue,query:D.query,limitToLast:D.limitToLast,get:D.get,mods:{A,D,U}};
-    let gotO=false,gotE=false;
-    const ready=()=>{if(gotO&&gotE)CLOUD_READY=true};
-    const lerr=e=>{CLOUD_ERR=String((e&&e.code)||(e&&e.message)||e);render(true)};
-    D.onValue(D.ref(FB.db,'orders'),s=>{DB.orders=toArr(s);gotO=true;ready();sched()},lerr);
-    D.onValue(D.ref(FB.db,'entries'),s=>{DB.entries=toArr(s);gotE=true;ready();sched()},lerr);
     D.onValue(D.ref(FB.db,'.info/connected'),s=>{ONLINE=!!s.val();renderHeader()});
     U.onAuthStateChanged(FB.auth,onAuth);
+    FB.authReady=true;render(true);
   }catch(e){CLOUD_ERR=String((e&&e.message)||e);render(true)}
+}
+/* 🔒 App Check: لو مفتاح الموقع موجود، كل طلب لقاعدة البيانات لازم يثبت إنه جاي من موقعك الحقيقي */
+async function appCheckOn(app){
+  if(!APPCHECK_SITE_KEY)return;
+  try{
+    const C=await import('https://www.gstatic.com/firebasejs/'+FB_VERSION+'/firebase-app-check.js');
+    C.initializeAppCheck(app,{provider:new C.ReCaptchaV3Provider(APPCHECK_SITE_KEY),isTokenAutoRefreshEnabled:true});
+  }catch(e){console.warn('AppCheck',e)}
+}
+/* 🔒 البيانات لا تُقرأ إلا بعد تسجيل الدخول بحساب مصرّح، وتُمسح من الذاكرة فور الخروج */
+function dataListen(){
+  if(!FB||FB.dataOn)return;
+  FB.dataOn=true;CLOUD_READY=false;CLOUD_ERR='';
+  let gotO=false,gotE=false;
+  const ready=()=>{if(gotO&&gotE)CLOUD_READY=true};
+  const lerr=e=>{CLOUD_ERR=String((e&&e.code)||(e&&e.message)||e);render(true)};
+  const D=FB.mods.D;
+  FB.offO=D.onValue(D.ref(FB.db,'orders'),s=>{DB.orders=cleanList(toArr(s),cleanOrder);gotO=true;ready();sched()},lerr);
+  FB.offE=D.onValue(D.ref(FB.db,'entries'),s=>{DB.entries=cleanList(toArr(s),cleanEntry);gotE=true;ready();sched()},lerr);
+}
+function dataStop(){
+  if(FB){[FB.offO,FB.offE].forEach(f=>{try{f&&f()}catch(e){}});FB.offO=FB.offE=null;FB.dataOn=false}
+  CLOUD_READY=false;CLOUD_ERR='';
+  if(DB){DB.orders=[];DB.entries=[]}
+  _ix={e:null,n:-1,map:null};
 }
 function seedCloud(){
   if(!isAdmin()||!FB)return;
@@ -485,12 +571,34 @@ async function pbk(pw,salt,it){
   const k=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveBits']);
   return new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt,iterations:it},k,256));
 }
-async function hashPw(pw){const s=crypto.getRandomValues(new Uint8Array(16)),it=150000;return {s:b64(s),it,h:b64(await pbk(pw,s,it))}}
-async function verifyPw(pw,g){return b64(await pbk(pw,unb64(g.s),g.it))===g.h}
+async function hashPw(pw){const s=crypto.getRandomValues(new Uint8Array(16)),it=PBKDF2_IT;return {s:b64(s),it,h:b64(await pbk(pw,s,it))}}
+/* مقارنة بزمن ثابت عشان ما يتعرفش من سرعة الرد أي جزء صح */
+const ctEq=(a,b)=>{a=String(a);b=String(b);let d=a.length^b.length;for(let i=0;i<Math.max(a.length,b.length);i++)d|=(a.charCodeAt(i)||0)^(b.charCodeAt(i)||0);return d===0};
+async function verifyPw(pw,g){if(!g||!g.s||!g.h)return false;const it=Math.min(2000000,Math.max(10000,Number(g.it)||PBKDF2_IT));return ctEq(b64(await pbk(pw,unb64(g.s),it)),g.h)}
+/* المحلي: كلمات سر المستخدمين تتحفظ مشفّرة (PBKDF2) بدل نص صريح — ترقية تلقائية للبيانات القديمة */
+async function migrateLocalPasswords(){
+  if(CLOUD||!DB||!DB.users||!(window.crypto&&crypto.subtle))return;
+  let ch=false;
+  for(const k of Object.keys(DB.users)){
+    const a=DB.users[k];
+    if(a&&typeof a.pass==='string'){
+      a.def=(a.pass===DEFAULT_PASS[k]);a.ph=await hashPw(a.pass);delete a.pass;ch=true;
+    }
+  }
+  if(ch)persist();
+}
+async function localPwOk(a,p){
+  if(a.ph)return verifyPw(p,a.ph);
+  return typeof a.pass==='string'&&ctEq(a.pass,p);
+}
+async function localSetPw(a,p){
+  try{a.ph=await hashPw(p);delete a.pass}catch(e){a.pass=p}
+  a.def=false;
+}
 /* المحلي: أول مرة بتتعيّن كلمة السر (مع تأكيد)، وبعد كده بتتحقق */
 async function gateCheckLocal(pw){
   if(!DB.gate){
-    if(pw.length<4)throw {code:'gate-short'};
+    if(pw.length<8)throw {code:'gate-short'};
     const p2=$('#g-pw2');if(!p2||pw!==p2.value)throw {code:'gate-mismatch'};
     DB.gate=await hashPw(pw);persist();return;
   }
@@ -501,6 +609,7 @@ async function gateCheckLocal(pw){
 async function secApp(){
   const M=FB.mods,name='sec'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
   const app=M.A.initializeApp(FIREBASE_CONFIG,name);
+  await appCheckOn(app);
   const auth=M.U.initializeAuth(app,{persistence:[M.U.inMemoryPersistence]});
   return {app,auth,db:M.D.getDatabase(app),done:()=>{try{M.A.deleteApp(app)}catch(e){}}};
 }
@@ -513,7 +622,7 @@ function profListen(){
   FB.profOn=true;
   try{
     FB.profOff=FB.onValue(FB.ref(FB.db,'profiles'),
-      s=>{PROFILES=toArr(s);if(VIEW==='settings')sched()},
+      s=>{PROFILES=cleanList(toArr(s),cleanProfile);if(VIEW==='settings')sched()},
       ()=>{PROFILES=null;if(VIEW==='settings')sched()});
   }catch(e){FB.profOn=false}
 }
@@ -543,20 +652,29 @@ function valUser(u){
   if(u==='admin'||u==='gate'||/^machine\d*$/.test(u))return 'هذا الاسم محجوز';
   return '';
 }
+/* 🔒 سياسة كلمات السر: 8 خانات على الأقل، حروف + أرقام، وليست من الكلمات الشائعة */
+const COMMON_PW=['12345678','123456789','1234567890','password','password1','qwerty123','11111111','00000000','admin123','12341234','abcd1234','a1234567','iloveyou','tarqeem1'];
+function pwPolicy(p,u){
+  if(p.length<8)return 'كلمة المرور 8 أحرف على الأقل';
+  if(p.length>128)return 'كلمة المرور طويلة جداً';
+  if(!/[A-Za-z؀-ۿ]/.test(p)||!/\d/.test(p))return 'كلمة المرور لازم تحتوي على حروف وأرقام معاً';
+  if(/^(.)\1+$/.test(p)||COMMON_PW.includes(p.toLowerCase()))return 'كلمة المرور سهلة التخمين — اختر كلمة أقوى';
+  if(u&&p.toLowerCase().includes(String(u).toLowerCase()))return 'كلمة المرور لا يجب أن تحتوي على اسم المستخدم';
+  return '';
+}
 function valPass(p,p2,u){
-  if(p.length<6)return 'كلمة المرور 6 أحرف على الأقل';
+  const b=pwPolicy(p,u);if(b)return b;
   if(p!==p2)return 'تأكيد كلمة المرور غير مطابق';
-  if(u&&p.toLowerCase()===u)return 'كلمة المرور لا يجب أن تطابق اسم المستخدم';
   return '';
 }
 function userErrMsg(e){
   const c=String((e&&(e.code||e.message))||'');
   const m={
     'gate-wrong':'كلمة سر الموافقة غير صحيحة'+(CLOUD?' — أو أن حساب الموافقة ('+GATE_EMAIL+') لم يُنشأ بعد في Firebase':''),
-    'gate-short':'كلمة سر الموافقة 4 أحرف على الأقل','gate-mismatch':'تأكيد كلمة سر الموافقة غير مطابق',
+    'gate-short':'كلمة سر الموافقة 8 أحرف على الأقل','gate-mismatch':'تأكيد كلمة سر الموافقة غير مطابق',
     'no-crypto':'هذا المتصفح لا يدعم التشفير — افتح البرنامج عبر رابط https',
     'dup':'اسم المستخدم موجود بالفعل','bad-current':'كلمة المرور الحالية غير صحيحة','orphan-pw':'اسم المستخدم مستخدم من قبل بكلمة مرور أخرى',
-    'auth/weak-password':'كلمة المرور ضعيفة (6 أحرف على الأقل)','auth/operation-not-allowed':'تسجيل الدخول بالبريد غير مفعّل في Firebase',
+    'auth/weak-password':'كلمة المرور ضعيفة — 8 خانات على الأقل بحروف وأرقام','auth/password-does-not-meet-requirements':'كلمة المرور لا تطابق سياسة كلمات السر في Firebase','auth/operation-not-allowed':'تسجيل الدخول بالبريد غير مفعّل في Firebase',
     'auth/too-many-requests':'محاولات خاطئة كثيرة — انتظر قليلاً ثم أعد المحاولة','auth/network-request-failed':'تعذر الاتصال بالإنترنت'
   };
   if(m[c])return m[c];
@@ -578,8 +696,8 @@ function userRows(){
     BASE_USERS.forEach(b=>rows.push({id:'b:'+b.k,user:b.user,displayName:((PROFILES||[]).find(p=>p.user===b.user)||{}).displayName||'',uid:((PROFILES||[]).find(p=>p.user===b.user)||{}).id,role:b.role,base:true,active:true}));
     (PROFILES||[]).forEach(p=>rows.push({id:'p:'+p.id,uid:p.id,user:p.user||'؟',displayName:p.displayName||'',role:p.role==='admin'?'admin':Number(p.role),active:p.active!==false}));
   }else{
-    BASE_USERS.forEach(b=>{const a=DB.users[b.k];if(a)rows.push({id:'b:'+b.k,user:a.user,displayName:a.displayName||'',role:b.role,base:true,active:a.active!==false,weak:a.pass===DEFAULT_PASS[b.k]})});
-    Object.keys(DB.users).filter(k=>k.charAt(0)==='x').forEach(k=>{const a=DB.users[k];rows.push({id:'x:'+k,user:a.user,displayName:a.displayName||'',role:a.role,active:a.active!==false})});
+    BASE_USERS.forEach(b=>{const a=DB.users[b.k];if(a)rows.push({id:'b:'+b.k,user:sStr(a.user,30),displayName:sStr(a.displayName,60),role:b.role,base:true,active:a.active!==false,weak:a.def===true||a.pass===DEFAULT_PASS[b.k]})});
+    Object.keys(DB.users).filter(k=>k.charAt(0)==='x'&&ID_RE.test(k)).forEach(k=>{const a=DB.users[k];const role=a.role==='admin'?'admin':Number(a.role);if(role!=='admin'&&!MACHINES.includes(role))return;rows.push({id:'x:'+k,user:sStr(a.user,30),displayName:sStr(a.displayName,60),role,active:a.active!==false})});
   }
   return rows;
 }
@@ -606,7 +724,7 @@ function userAddModal(){
    '<label class="f">الاسم الظاهر بالعربية<input type="text" id="nu-name" autocomplete="name" placeholder="مثال: أحمد محمد"></label>'+
    '<label class="f">اسم المستخدم (إنجليزي)<input type="text" id="nu-u" autocomplete="off" autocapitalize="off" placeholder="مثال: ahmed" style="direction:ltr;text-align:right"></label>'+
    '<label class="f">الصلاحية<select id="nu-r">'+MACHINES.map(m=>'<option value="'+m+'">'+MNAME(m)+' (يعدّل ماكينته فقط)</option>').join('')+'<option value="admin">مدير عام (يعدّل كل شيء)</option></select></label>'+
-   '<label class="f">كلمة المرور (6 أحرف على الأقل)<input type="password" id="nu-p" autocomplete="new-password"></label>'+
+   '<label class="f">كلمة المرور (8 خانات على الأقل، حروف وأرقام)<input type="password" id="nu-p" autocomplete="new-password"></label>'+
    '<label class="f">تأكيد كلمة المرور<input type="password" id="nu-p2" autocomplete="new-password"></label>'+
    gateFieldHTML()+'</div>'+mActions('userAddGo()','إضافة'));
 }
@@ -637,7 +755,8 @@ async function userAddGo(){
     }else{
       await gateCheckLocal(gp);
       if(Object.values(DB.users).some(a=>String(a.user).toLowerCase()===u))throw {code:'dup'};
-      DB.users[uid('x')]={user:u,displayName,pass:p,role,active:true};
+      const na={user:u,displayName,role,active:true};await localSetPw(na,p);
+      DB.users[uid('x')]=na;persist();
     }
     auditLog('مستخدم جديد',displayName+' ('+u+') · '+roleLabel(role));
     closeModal();render();toast('تمت إضافة المستخدم «'+displayName+'» ✓','ok');
@@ -684,7 +803,7 @@ function userPassModal(id){
   UM_TARGET=id;
   openModal('<h3>🔑 تغيير كلمة السر</h3><div class="muted" style="margin-bottom:10px">المستخدم: <b class="ltr">'+esc(r.user)+'</b> — '+esc(roleLabel(r.role))+'</div><div class="fgrid" style="grid-template-columns:1fr">'+
    (CLOUD?'<label class="f">كلمة المرور الحالية<input type="password" id="np-c" autocomplete="off"></label>':'')+
-   '<label class="f">كلمة المرور الجديدة (6 أحرف على الأقل)<input type="password" id="np-p" autocomplete="new-password"></label>'+
+   '<label class="f">كلمة المرور الجديدة (8 خانات على الأقل، حروف وأرقام)<input type="password" id="np-p" autocomplete="new-password"></label>'+
    '<label class="f">تأكيد كلمة المرور الجديدة<input type="password" id="np-p2" autocomplete="new-password"></label>'+
    gateFieldHTML()+'</div>'+
    (CLOUD?'<div class="muted" style="margin-top:8px;font-size:12.5px;line-height:1.8">Firebase يتطلب معرفة كلمة المرور الحالية لتغييرها. لو نسيتها: أضف مستخدماً جديداً بدلها وعطّل القديم، أو أعد ضبطها من لوحة Firebase.</div>':'')+
@@ -712,7 +831,7 @@ async function userPassGo(){
     }else{
       await gateCheckLocal(gp);
       const a=DB.users[UM_TARGET.slice(2)];if(!a)throw {code:'error'};
-      a.pass=np;
+      await localSetPw(a,np);persist();
     }
     auditLog('تغيير كلمة سر','«'+r.user+'»');
     closeModal();render();
@@ -746,6 +865,7 @@ async function userStatusGo(){
       await gateCheckLocal(gp);
       const k=UM_TARGET.slice(2);
       if(UM_KIND==='del')delete DB.users[k];else DB.users[k].active=!r.active;
+      persist();
     }
     auditLog(UM_KIND==='del'?'حذف مستخدم':r.active?'تعطيل مستخدم':'تفعيل مستخدم','«'+r.user+'»');
     closeModal();render();toast('تم ✓','ok');
@@ -759,14 +879,14 @@ function gateChangeModal(){
   const first=!CLOUD&&!DB.gate;
   openModal('<h3>🛡️ '+(first?'تعيين':'تغيير')+' كلمة سر الموافقة</h3><div class="fgrid" style="grid-template-columns:1fr">'+
    (first?'':'<label class="f">كلمة سر الموافقة الحالية<input type="password" id="gc-o" autocomplete="off"></label>')+
-   '<label class="f">كلمة سر الموافقة الجديدة (6 أحرف على الأقل)<input type="password" id="gc-n" autocomplete="new-password"></label>'+
+   '<label class="f">كلمة سر الموافقة الجديدة (8 خانات على الأقل، حروف وأرقام)<input type="password" id="gc-n" autocomplete="new-password"></label>'+
    '<label class="f">تأكيد كلمة سر الموافقة الجديدة<input type="password" id="gc-n2" autocomplete="new-password"></label></div>'+
    mActions('gateChangeGo()',first?'تعيين':'تغيير'));
 }
 async function gateChangeGo(){
   if(!isAdmin())return;
   const first=!CLOUD&&!DB.gate,o=first?'':$('#gc-o').value,n=$('#gc-n').value,n2=$('#gc-n2').value;
-  const bad=(first||o?'':'اكتب كلمة سر الموافقة الحالية')||(n.length<6?'كلمة سر الموافقة الجديدة 6 أحرف على الأقل':'')||(n!==n2?'تأكيد كلمة السر غير مطابق':'')||(!first&&n===o?'الجديدة مطابقة للحالية':'');
+  const bad=(first||o?'':'اكتب كلمة سر الموافقة الحالية')||pwPolicy(n)||(n!==n2?'تأكيد كلمة السر غير مطابق':'')||(!first&&n===o?'الجديدة مطابقة للحالية':'');
   if(bad)return umErr(bad);
   umErr('');umBusy(true);
   let g=null;
@@ -834,6 +954,7 @@ function dailySeries(days,metric){
 }
 
 /* ============== الصلاحيات ============== */
+const myUidNow=()=>CLOUD&&FB&&FB.auth&&FB.auth.currentUser?FB.auth.currentUser.uid:'';
 const isAdmin=()=>!!SESSION&&SESSION.role==='admin';
 const canEdit=m=>!!SESSION&&(SESSION.role==='admin'||SESSION.role===m);
 const whoName=()=>!SESSION?'':(SESSION.displayName|| (SESSION.role==='admin'?'المدير العام':MNAME(SESSION.role)));
@@ -855,7 +976,7 @@ function openModal(inner,wide){
   $('#modal-root').innerHTML='<div class="overlay" onmousedown="if(event.target===this)closeModal()"><div class="modal'+(wide?' wide':'')+'" role="dialog" aria-modal="true">'+inner+'</div></div>';
   const f=$('#modal-root input,#modal-root select,#modal-root textarea');if(f)setTimeout(()=>{if(!$('#modal-root').contains(document.activeElement))f.focus()},30);
 }
-function closeModal(){$('#modal-root').innerHTML='';CONFIRM_CB=null}
+function closeModal(){if(FORCE_PW!=null)return;$('#modal-root').innerHTML='';CONFIRM_CB=null}
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
 /* تأكيد: msg نص أو قائمة تحذيرات · word = كلمة لازم المستخدم يكتبها قبل ما يتفعّل الزرار (للعمليات الخطرة) */
 function confirmBox(msg,cb,okLabel,word){
@@ -878,21 +999,25 @@ function loginModal(msg){
 }
 async function doLogin(){
   const u=$('#l-u').value.trim().toLowerCase(),p=$('#l-p').value;
+  const left=lockLeft();
+  if(left){$('#l-err').textContent='🔒 محاولات خاطئة كثيرة — حاول مرة أخرى بعد '+left+' ثانية';return}
+  if(!u||!p){$('#l-err').textContent='اكتب اسم المستخدم وكلمة المرور';return}
+  if(!/^[a-z0-9][a-z0-9._-]{1,29}$/.test(u)||p.length>128){lockFail();$('#l-err').textContent='اسم المستخدم أو كلمة المرور غير صحيحة';return}
   if(CLOUD){
     if(!FB){$('#l-err').textContent='لم يتم الاتصال بالسحابة بعد — انتظر لحظة وحاول مرة أخرى';return}
-    if(!u||!p){$('#l-err').textContent='اكتب اسم المستخدم وكلمة المرور';return}
     $('#l-err').textContent='جاري الدخول…';
     try{
       NAV_AFTER=true;
       const tmo=new Promise((_,rej)=>setTimeout(()=>rej({code:'timeout'}),15000));
-      await Promise.race([FB.signInWithEmailAndPassword(FB.auth,u.includes('@')?u:u+'@'+ACCOUNT_DOMAIN,p),tmo]);
-      closeModal();
+      await Promise.race([FB.signInWithEmailAndPassword(FB.auth,u+'@'+ACCOUNT_DOMAIN,p),tmo]);
+      lockSet(null);closeModal();
     }catch(e){
       NAV_AFTER=false;
       const c=String(e&&e.code||'');
+      if(/invalid-credential|wrong-password|user-not-found|invalid-email|invalid-login|too-many/.test(c))lockFail();
       const el=$('#l-err');if(!el)return;
       el.textContent=
-        /invalid-credential|wrong-password|user-not-found|invalid-email|invalid-login/.test(c)?'اسم المستخدم أو كلمة المرور غير صحيحة (كلمة المرور في Firebase 6 خانات على الأقل)':
+        /invalid-credential|wrong-password|user-not-found|invalid-email|invalid-login/.test(c)?'اسم المستخدم أو كلمة المرور غير صحيحة':
         c==='timeout'?'خدمة الدخول لا ترد. افتح البرنامج من متصفح عادي (Chrome أو Safari) عبر رابط الاستضافة وليس من معاينة الملف، وتأكد من الإنترنت':
         c==='auth/operation-not-allowed'?'تسجيل الدخول بالبريد غير مفعّل: Firebase ← Authentication ← Sign-in method ← Email/Password ← Enable':
         c==='auth/unauthorized-domain'?'هذا الدومين غير مصرّح: Firebase ← Authentication ← Settings ← Authorized domains ← أضف دومين الصفحة':
@@ -903,23 +1028,59 @@ async function doLogin(){
   }
   for(const k of Object.keys(DB.users)){
     const a=DB.users[k];
-    if(a.active!==false&&a.user.toLowerCase()===u&&a.pass===p){
-      const rl=k==='admin'?'admin':(a.role!=null?a.role:Number(k));
-      setSession({role:rl,displayName:a.displayName||''});
+    if(a&&a.active!==false&&String(a.user).toLowerCase()===u&&(await localPwOk(a,p))){
+      const rl=k==='admin'?'admin':(a.role==='admin'?'admin':Number(a.role!=null?a.role:k));
+      if(rl!=='admin'&&!MACHINES.includes(rl))break;
+      lockSet(null);
+      if(!a.ph){await localSetPw(a,p);a.def=(p===DEFAULT_PASS[k]);persist()}
+      setSession({role:rl,displayName:sStr(a.displayName,60),k});idleTouch();
       auditLog('تسجيل دخول','دخول المستخدم '+whoName());
       closeModal();
       if(rl!=='admin')VIEW=rl;
-      render();toast('مرحباً '+whoName()+'، أهلاً بعودتك','ok');return;
+      render();toast('مرحباً '+whoName()+'، أهلاً بعودتك','ok');
+      if(a.def===true)forcePwModal(k);
+      return;
     }
   }
+  lockFail();
   $('#l-err').textContent='اسم المستخدم أو كلمة المرور غير صحيحة';
 }
-function logout(){if(SESSION)auditLog('تسجيل خروج','خروج المستخدم '+whoName());if(CLOUD&&FB){profStop();cw(()=>FB.signOut(FB.auth))}setSession(null);EDITING=null;if(VIEW==='settings')VIEW='dash';render();toast('تم تسجيل الخروج')}
+/* 🔒 المحلي: إجبار تغيير كلمة السر الافتراضية قبل استخدام البرنامج */
+let FORCE_PW=null;
+function forcePwModal(k){
+  FORCE_PW=k;
+  $('#modal-root').innerHTML='<div class="overlay"><div class="modal" role="dialog" aria-modal="true"><h3>🔑 لازم تغيّر كلمة السر الافتراضية</h3>'+
+   '<div class="muted" style="margin-bottom:10px;line-height:1.9">كلمة السر الحالية افتراضية ومعروفة — اختر كلمة جديدة (8 خانات على الأقل، حروف وأرقام).</div>'+
+   '<div class="fgrid" style="grid-template-columns:1fr"><label class="f">كلمة السر الجديدة<input type="password" id="fp-p" autocomplete="new-password"></label><label class="f">تأكيد كلمة السر<input type="password" id="fp-p2" autocomplete="new-password"></label></div>'+
+   '<div class="err-txt" id="fp-err"></div><div class="actions"><button class="btn primary" onclick="forcePwGo()">حفظ</button><button class="btn light" onclick="FORCE_PW=null;logout()">خروج</button></div></div></div>';
+  setTimeout(()=>{const f=$('#fp-p');f&&f.focus()},30);
+}
+async function forcePwGo(){
+  const a=DB.users[FORCE_PW];if(!a)return;
+  const p=$('#fp-p').value,p2=$('#fp-p2').value;
+  const bad=valPass(p,p2,a.user)||(p===DEFAULT_PASS[FORCE_PW]?'اختر كلمة مختلفة عن الافتراضية':'');
+  if(bad){$('#fp-err').textContent=bad;return}
+  await localSetPw(a,p);persist();
+  auditLog('تغيير كلمة سر','«'+a.user+'» (إلزامي بعد أول دخول)');
+  FORCE_PW=null;closeModal();toast('تم تغيير كلمة السر ✓','ok');
+}
+function logout(){
+  if(SESSION)auditLog('تسجيل خروج','خروج المستخدم '+whoName());
+  if(CLOUD&&FB){profStop();auditStop();dataStop();cw(()=>FB.signOut(FB.auth))}
+  setSession(null);EDITING=null;FORCE_PW=null;if(VIEW==='settings')VIEW='dash';closeModal();render();toast('تم تسجيل الخروج');
+}
+/* 🔒 خروج تلقائي عند عدم النشاط */
+let IDLE_LAST=Date.now();
+function idleTouch(){IDLE_LAST=Date.now()}
+['pointerdown','keydown','scroll','touchstart'].forEach(ev=>addEventListener(ev,idleTouch,{passive:true,capture:true}));
+setInterval(()=>{
+  if(SESSION&&Date.now()-IDLE_LAST>IDLE_MIN*60000){logout();toast('تم تسجيل الخروج تلقائياً لعدم النشاط '+IDLE_MIN+' دقيقة','err')}
+},30000);
 
 /* ============== الرسم ============== */
 function renderHeader(){
   const net=CLOUD?'<span class="chip-user" title="حالة الاتصال بالسحابة">'+(ONLINE?'🟢 متصل':'🔴 غير متصل')+'</span>':'';
-  $('#who').innerHTML=net+'<button class="btn ghost sm" onclick="searchModal()">🔍 بحث</button><button class="btn ghost sm" onclick="reportModal()">📋 تقرير</button>'+(SESSION
+  $('#who').innerHTML=net+(CLOUD&&!SESSION?'':'<button class="btn ghost sm" onclick="searchModal()">🔍 بحث</button><button class="btn ghost sm" onclick="reportModal()">📋 تقرير</button>')+(SESSION
    ? '<span class="chip-user">👤 '+esc(whoName())+'</span><button class="btn ghost sm" onclick="logout()">خروج</button>'
    : '<button class="btn ghost" onclick="loginModal()">🔐 تسجيل الدخول</button>');
 }
@@ -950,6 +1111,13 @@ function render(keep){
   const qf=!!(keep&&document.activeElement&&document.activeElement.id==='lg-q');
   renderHeader();renderTabs();
   const v=$('#view');
+  if(CLOUD&&!SESSION){
+    v.innerHTML=(FB&&FB.authReady)||CLOUD_ERR
+     ?(CLOUD_ERR?'<div class="card lock"><div class="ic">⚠️</div><div style="flex:1"><b>تعذر الاتصال بالخدمة</b><div class="muted">'+esc(CLOUD_ERR)+'</div></div><button class="btn primary" onclick="location.reload()">إعادة المحاولة</button></div>'
+       :'<div class="card lock"><div class="ic">🔐</div><div style="flex:1"><b>البيانات محمية</b><div class="muted">سجّل الدخول بحسابك لعرض البيانات</div></div><button class="btn primary" onclick="loginModal()">تسجيل الدخول</button></div>')
+     :'<div class="empty">⏳ جاري الاتصال…</div>';
+    return;
+  }
   if(CLOUD&&!CLOUD_READY){
     v.innerHTML=CLOUD_ERR
      ?'<div class="card lock"><div class="ic">⚠️</div><div style="flex:1"><b>تعذر الاتصال بقاعدة البيانات</b><div class="muted">'+esc(CLOUD_ERR)+' — تأكد من الإنترنت ومن إعدادات Firebase وقواعد القراءة.</div></div><button class="btn primary" onclick="location.reload()">إعادة المحاولة</button></div>'
@@ -1201,7 +1369,8 @@ function saveEntry(m,force){
   if([g,b,dg,db].some(isNaN))return err('الأرقام يجب أن تكون صحيحة وغير سالبة (بدون كسور أو حروف)');
   if(g+b+dg+db===0)return err('أدخل قيمة واحدة على الأقل');
   const old=EDITING?DB.entries.find(e=>e.id===EDITING):null;
-  const rec={id:EDITING||uid('e'),order:o.id,m:o.machine,date,g,b,dg,db,note:$('#f-note').value.trim(),by:whoName(),ts:new Date().toISOString()};
+  const rec={id:EDITING||uid('e'),order:o.id,m:o.machine,date,g,b,dg,db,note:sStr($('#f-note').value.trim(),500),by:sStr(whoName(),80),ts:new Date().toISOString()};
+  const myUid=myUidNow();if(myUid)rec.uid=myUid;
   const test=EDITING?DB.entries.map(e=>e.id===EDITING?rec:e):DB.entries.concat(rec);
   const t=totals(o,test);
   if(t.prod>qtyOf(o))return err('إجمالي إنتاج الأمر سيصبح '+fmt(t.prod)+' وهو أكبر من كمية الأمر ('+fmt(qtyOf(o))+' فرخ) — المتبقي المتاح للإنتاج: '+fmt(Math.max(0,qtyOf(o)-(t.prod-g-b)))+' فرخ');
@@ -1250,6 +1419,7 @@ function delEntry(id){
 function undoDelEntry(e){
   const o=DB.orders.find(x=>x.id===e.order);if(!o||!canEdit(o.machine))return;
   if(DB.entries.some(x=>x.id===e.id))return;
+  e={...e};const myUid=myUidNow();if(myUid)e.uid=myUid;
   const test=DB.entries.concat(e),t=totals(o,test);
   if(t.prod>qtyOf(o)||t.sg<0||t.sb<0){toast('تعذر الاسترجاع: الأرصدة تغيّرت بعد الحذف','err');return}
   DB.entries=test;o.modified=new Date().toISOString();cloudEntry(e);cloudOrderTouch(o);
@@ -1273,7 +1443,8 @@ function orderModal(m,id){
 }
 function saveOrder(m,id){
   const err=t=>{$('#o-err').textContent=t};
-  const denom=$('#o-den').value.trim(),notes=$('#o-notes').value.trim();
+  const denom=sStr($('#o-den').value.trim(),60),notes=sStr($('#o-notes').value.trim(),1000);
+  if($('#o-num').value.length>40)return err('رقم الأمر طويل جداً');
   /* رقم الأمر يتحفظ كنص كما هو (أرقام عربية تتحول لإنجليزية) — مش تاريخ */
   const number=normDigits($('#o-num').value).replace(/\s+/g,'').replace(/[\\⁄∕]/g,'/');
   if(!number)return err('اكتب رقم الأمر');
@@ -1384,10 +1555,9 @@ function applyDataset(d){
   if(CLOUD&&FB){
     const O={},E={},A={};
     d.orders.forEach(o=>O[o.id]=plain(o));
-    d.entries.forEach(e=>{const x=plain(e);if(x.m==null){const oo=d.orders.find(z=>z.id===x.order);if(oo)x.m=oo.machine}E[x.id]=x});
-    (d.audit||[]).forEach(a=>{if(a&&a.id)A[a.id]=plain(a)});
+    d.entries.forEach(e=>{const x=plain(e);if(x.m==null){const oo=d.orders.find(z=>z.id===x.order);if(oo)x.m=oo.machine}if(x.m!=null)E[x.id]=x});
+    /* 🔒 سجل التدقيق على السحابة غير قابل للمسح أو الاستبدال — الاستبدال يمس الأوامر والحركات فقط */
     const patch={orders:Object.keys(O).length?O:null,entries:Object.keys(E).length?E:null};
-    if(Array.isArray(d.audit))patch.audit=Object.keys(A).length?A:null;
     cw(()=>FB.update(FB.ref(FB.db),patch));
     return;
   }
@@ -1398,10 +1568,16 @@ function applyDataset(d){
 $('#file-in').addEventListener('change',ev=>{
   const f=ev.target.files[0];if(!f)return;
   if(!isAdmin()){toast('هذه العملية للمدير العام فقط','err');return}
+  if(f.size>MAX_IMPORT_BYTES){toast('الملف كبير جداً','err');return}
   const r=new FileReader();
   r.onload=()=>{
     let d;try{d=JSON.parse(r.result)}catch(e){toast('الملف غير صالح','err');return}
     if(!d||!Array.isArray(d.orders)||!Array.isArray(d.entries)){toast('هذا ليس ملف نسخة احتياطية صالح','err');return}
+    /* 🔒 تنقية محتوى الملف: أي سجل بصيغة غير سليمة يتم تجاهله */
+    const n0=d.orders.length+d.entries.length;
+    d={orders:cleanList(d.orders,cleanOrder),entries:cleanList(d.entries,cleanEntry),audit:Array.isArray(d.audit)?cleanList(d.audit,cleanAudit):undefined};
+    const skipped=n0-(d.orders.length+d.entries.length);
+    if(skipped>0)toast('تم تجاهل '+skipped+' سجل غير صالح في الملف','err');
     if(IMPORT_MODE==='replace'){
       confirmBox('سيتم استبدال كل البيانات الحالية ('+DB.orders.length+' أمر / '+DB.entries.length+' حركة) بمحتوى الملف ('+d.orders.length+' أمر / '+d.entries.length+' حركة). تُحفظ نسخة تلقائية قبل الاستبدال للرجوع إليها من «نقطة الاسترجاع».',()=>{
         saveRestorePoint('قبل استبدال البيانات');
@@ -1620,9 +1796,10 @@ let XL_P=null;
 function loadXLSX(){
   if(window.XLSX)return Promise.resolve(window.XLSX);
   if(XL_P)return XL_P;
-  const urls=['https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js','https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js'];
+  /* 🔒 نسخة 0.20.3 الرسمية من SheetJS — النسخة القديمة 0.18.5 فيها ثغرات معروفة عند قراءة ملفات Excel متلاعب فيها (CVE-2023-30533 / CVE-2024-22363) */
+  const urls=['https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js'];
   XL_P=urls.reduce((p,u)=>p.catch(()=>new Promise((res,rej)=>{
-    const s=document.createElement('script');s.src=u;
+    const s=document.createElement('script');s.src=u;s.crossOrigin='anonymous';s.referrerPolicy='no-referrer';
     s.onload=()=>window.XLSX?res(window.XLSX):rej();s.onerror=()=>rej();document.head.appendChild(s);
   })),Promise.reject()).catch(e=>{XL_P=null;throw e});
   return XL_P;
@@ -1633,6 +1810,8 @@ function pickExcel(){
 }
 $('#xl-in').addEventListener('change',ev=>{
   const f=ev.target.files[0];if(!f)return;
+  if(!isAdmin()){toast('الاستيراد من Excel للمدير العام فقط','err');return}
+  if(f.size>MAX_IMPORT_BYTES){toast('الملف كبير جداً','err');return}
   toast('جاري قراءة الملف…');
   const r=new FileReader();
   r.onerror=()=>toast('تعذر قراءة الملف','err');
@@ -1791,7 +1970,7 @@ function logHTML(m){
 const AUDIT_LOCAL_KEY='tarqeem_audit_fallback_v1';
 let AUDIT=[],AUDIT_LOCAL=[],AUDIT_STATUS='لم يتم فحص سجل التدقيق بعد',AUDIT_Q='';
 function loadAuditFallback(){
-  try{const a=JSON.parse(localStorage.getItem(AUDIT_LOCAL_KEY)||'[]');return Array.isArray(a)?a:[]}catch(e){return []}
+  try{const a=JSON.parse(localStorage.getItem(AUDIT_LOCAL_KEY)||'[]');return cleanList(a,cleanAudit)}catch(e){return []}
 }
 AUDIT_LOCAL=loadAuditFallback();
 function saveAuditFallback(){
@@ -1806,7 +1985,9 @@ function auditLocalFallback(rec,reason){
   toast('تنبيه: تعذر حفظ عملية في سجل التدقيق السحابي. تم الاحتفاظ بها محلياً على هذا الجهاز فقط.','err');
 }
 function auditLog(act,txt){
-  const rec={id:uid('a'),ts:new Date().toISOString(),by:whoName()||'—',act:String(act||'عملية'),txt:String(txt||'')};
+  const rec={id:uid('a'),ts:new Date().toISOString(),by:sStr(whoName()||'—',80),act:sStr(act||'عملية',80),txt:sStr(txt||'',2000)};
+  const myUid=myUidNow();if(myUid)rec.uid=myUid;
+  if(CLOUD&&!myUid)return rec;   /* بدون جلسة سحابية لا يوجد ما يُسجّل */
   if(CLOUD){
     if(!FB){auditLocalFallback(rec,'لم تكتمل تهيئة Firebase');return rec}
     AUDIT_STATUS='جاري تسجيل آخر عملية…';
@@ -1830,7 +2011,7 @@ function auditListen(){
   AUDIT_STATUS='جاري تحميل سجل التدقيق…';
   try{
     FB.auditOff=FB.onValue(FB.query(FB.ref(FB.db,'audit'),FB.limitToLast(500)),
-      s=>{AUDIT=toArr(s).sort((a,b)=>String(b.ts).localeCompare(String(a.ts)));AUDIT_STATUS='تم الاتصال بسجل التدقيق — آخر '+AUDIT.length+' عملية سحابية';if(VIEW==='settings')sched()},
+      s=>{AUDIT=cleanList(toArr(s),cleanAudit).sort((a,b)=>String(b.ts).localeCompare(String(a.ts)));AUDIT_STATUS='تم الاتصال بسجل التدقيق — آخر '+AUDIT.length+' عملية سحابية';if(VIEW==='settings')sched()},
       e=>{AUDIT=null;AUDIT_STATUS='تعذر قراءة سجل التدقيق: '+String((e&&e.code)||'تحقق من قواعد Firebase');if(VIEW==='settings')sched()});
   }catch(e){FB.auditOn=false;AUDIT=null;AUDIT_STATUS='تعذر تشغيل سجل التدقيق: '+String(e&&e.message||e)}
 }
@@ -1840,7 +2021,7 @@ function auditStop(){
 }
 function auditExport(){
   const list=CLOUD?[(AUDIT||[]),AUDIT_LOCAL].flat():((DB.audit||[]).slice());
-  const q=v=>'"'+String(v==null?'':v).replace(/"/g,'""')+'"';
+  const q=v=>{let t=String(v==null?'':v);if(/^[=+\-@\t\r]/.test(t))t="'"+t;return '"'+t.replace(/"/g,'""')+'"'};
   const rows=[['الوقت','المستخدم','العملية','التفاصيل','حالة الحفظ']];
   list.sort((a,b)=>String(a.ts).localeCompare(String(b.ts))).forEach(a=>rows.push([fmtTime(a.ts),a.by,a.act,a.txt,a.localOnly?'محلي فقط':'مسجل']));
   download('tarqeem-audit-'+todayStr()+'.csv','\ufeff'+rows.map(r=>r.map(q).join(',')).join('\r\n'),'text/csv;charset=utf-8');
@@ -1878,7 +2059,7 @@ function saveRestorePoint(label){
   }catch(e){}
 }
 function getRestorePoint(){
-  try{const s=JSON.parse(localStorage.getItem(RP_KEY));if(s&&Array.isArray(s.orders)&&Array.isArray(s.entries))return s}catch(e){}
+  try{const s=JSON.parse(localStorage.getItem(RP_KEY));if(s&&Array.isArray(s.orders)&&Array.isArray(s.entries))return {ts:sStr(s.ts,40),label:sStr(s.label,120),orders:cleanList(s.orders,cleanOrder),entries:cleanList(s.entries,cleanEntry),audit:Array.isArray(s.audit)?cleanList(s.audit,cleanAudit):undefined}}catch(e){}
   return null;
 }
 function restoreLast(){
@@ -2183,7 +2364,9 @@ if(CLOUD){
   DB=loadDB();
   SESSION=loadSession();
   if(SESSION&&SESSION.role!=='admin'&&!MACHINES.includes(SESSION.role))SESSION=null;
+  if(SESSION)SESSION.displayName=sStr(SESSION.displayName,60);
   render();
+  migrateLocalPasswords().then(()=>{if(SESSION&&SESSION.k!=null&&DB.users[SESSION.k]&&DB.users[SESSION.k].def===true)forcePwModal(SESSION.k)}).catch(()=>{});
   if(MEMORY_ONLY)toast('تنبيه: هذا المتصفح لا يسمح بحفظ البيانات — ستضيع عند إغلاق الصفحة','err');
 }
 </script>
