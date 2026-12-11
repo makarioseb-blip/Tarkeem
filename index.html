@@ -388,6 +388,8 @@ function parseNum(v){
    كل بيانات تيجي من السحابة أو من ملف أو من تخزين المتصفح بتتفلتر هنا بشكل صارم قبل ما تتعرض أو تتكتب،
    فلو حد كتب بيانات خبيثة مباشرة (أو ملف نسخة متلاعب فيه) ما تقدرش تنفّذ كود داخل البرنامج. */
 const ID_RE=/^[A-Za-z0-9_-]{1,64}$/, DATE_RE=/^\d{4}-\d{2}-\d{2}$/;
+/* اسم المستخدم هو مفتاح سجل الصلاحيات في Firebase، فمايقبلش نقطة */
+const UNAME_RE=/^[a-z0-9][a-z0-9_-]{2,29}$/;
 const sStr=(v,n)=>(v==null?'':String(v)).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g,'').slice(0,n);
 const sInt=(v,max)=>{const n=Number(v);return Number.isInteger(n)&&n>=0&&n<=max?n:0};
 function cleanOrder(o){
@@ -420,6 +422,14 @@ function cleanProfile(p){
   const role=p.role==='admin'?'admin':Number(p.role);
   if(role!=='admin'&&!MACHINES.includes(role))return null;
   return {id:String(p.id),user:sStr(p.user,30).toLowerCase(),displayName:sStr(p.displayName,60),role,active:p.active!==false};
+}
+function cleanAccess(a){
+  if(!a||typeof a!=='object')return null;
+  const id=String(a.id==null?'':a.id);if(!UNAME_RE.test(id))return null;
+  const role=(a.role==='admin'||a.role==='supervisor'||a.role==='operator')?a.role:null;if(!role)return null;
+  const m=Number(a.m);if(role==='operator'&&!MACHINES.includes(m))return null;
+  const edit=a.edit&&typeof a.edit==='object'?MACHINES.filter(k=>a.edit[k]===true):[];
+  return {id,user:id,displayName:sStr(a.displayName,60),role,m:role==='operator'?m:0,edit:role==='supervisor'?edit:[],active:a.active!==false};
 }
 const cleanList=(a,f)=>Array.isArray(a)?a.map(f).filter(Boolean):[];
 /* ============== 🔒 قفل الدخول بعد المحاولات الخاطئة ============== */
@@ -496,22 +506,37 @@ const cloudEntry=e=>{if(CLOUD&&FB)cw(()=>FB.set(FB.ref(FB.db,'entries/'+e.id),pl
 const cloudDelEntry=id=>{if(CLOUD&&FB)cw(()=>FB.remove(FB.ref(FB.db,'entries/'+id)))};
 function withM(e){if(e.m==null){const o=DB.orders.find(x=>x.id===e.order);if(o)return {...e,m:o.machine}}return e}
 const toArr=s=>{const v=s.val();return v&&typeof v==='object'?Object.keys(v).filter(k=>v[k]&&typeof v[k]==='object').map(k=>({...v[k],id:v[k].id||k})):[]};
+/* مراقبة صلاحيات المستخدم الحالي لحظياً: لو الإدارة عدّلتها أو عطّلت الحساب يسري التغيير بدون إعادة دخول */
+let PW_SIG;
+function permWatch(user){
+  if(!FB||!user)return;
+  const name=String(user.email||'').split('@')[0].toLowerCase();
+  PW_SIG=undefined;
+  try{
+    FB.pwOff=FB.onValue(FB.ref(FB.db,'access/'+name),s=>{
+      const sig=JSON.stringify(s.val()||null);
+      if(PW_SIG===undefined){PW_SIG=sig;return}
+      if(sig!==PW_SIG){PW_SIG=sig;if(FB.auth.currentUser)onAuth(FB.auth.currentUser,true)}
+    },()=>{});
+  }catch(e){}
+}
+function permStop(){if(FB&&FB.pwOff){try{FB.pwOff()}catch(e){}FB.pwOff=null}PW_SIG=undefined}
 function sched(){if(RAF)return;RAF=requestAnimationFrame(()=>{RAF=0;render(true)})}
 let AUTH_TK=0;
-async function onAuth(user){
+async function onAuth(user,refresh){
   const tk=++AUTH_TK;
-  auditStop();profStop();dataStop();
+  auditStop();profStop();dataStop();permStop();
   if(!user){setSession(null);EDITING=null;if(VIEW==='settings')VIEW='dash';render(true);return}
   const R=await resolveRole(user);
   if(tk!==AUTH_TK)return;
-  if(R.role==null){cw(()=>FB.signOut(FB.auth));toast(R.off?'هذا الحساب معطّل':'هذا الحساب غير مصرّح له بالبرنامج','err');return}
+  if(R.role==null){cw(()=>FB.signOut(FB.auth));toast(R.off?'هذا الحساب معطّل':R.legacy?'صلاحيات هذا الحساب تحتاج ترحيلاً — اطلب من المدير تنفيذ «ترحيل الحسابات القديمة»':'هذا الحساب غير مصرّح له بالبرنامج','err');return}
   const role=R.role;
-  setSession({role,displayName:sStr(R.displayName,60)});
-  idleTouch();dataListen();
-  auditLog('تسجيل دخول','دخول المستخدم '+whoName());
+  setSession({role,edit:R.edit||[],displayName:sStr(R.displayName,60)});
+  idleTouch();dataListen();permWatch(user);
+  if(!refresh)auditLog('تسجيل دخول','دخول المستخدم '+whoName());
   if(role==='admin'){auditListen();profListen()}
-  if(NAV_AFTER){NAV_AFTER=false;if(role!=='admin')VIEW=role;}
-  toast('مرحباً '+whoName()+'، أهلاً بعودتك','ok');
+  if(NAV_AFTER){NAV_AFTER=false;VIEW=homeView()}
+  toast(refresh?'تم تحديث صلاحياتك: '+accDesc(role==='admin'?'admin':role==='sup'?'supervisor':'operator',role,R.edit):'مرحباً '+whoName()+'، أهلاً بعودتك','ok');
   render(true);
 }
 async function initCloud(){
@@ -547,9 +572,12 @@ function dataListen(){
   let gotO=false,gotE=false;
   const ready=()=>{if(gotO&&gotE)CLOUD_READY=true};
   const lerr=e=>{CLOUD_ERR=String((e&&e.code)||(e&&e.message)||e);render(true)};
-  const D=FB.mods.D;
-  FB.offO=D.onValue(D.ref(FB.db,'orders'),s=>{DB.orders=cleanList(toArr(s),cleanOrder);gotO=true;ready();sched()},lerr);
-  FB.offE=D.onValue(D.ref(FB.db,'entries'),s=>{DB.entries=cleanList(toArr(s),cleanEntry);gotE=true;ready();sched()},lerr);
+  const D=FB.mods.D,opM=isOp()?SESSION.role:null;
+  /* المدخل لا يقرأ إلا ماكينته (القواعد تفرض ذلك على السيرفر أيضاً) */
+  const qO=opM?D.query(D.ref(FB.db,'orders'),D.orderByChild('machine'),D.equalTo(opM)):D.ref(FB.db,'orders');
+  const qE=opM?D.query(D.ref(FB.db,'entries'),D.orderByChild('m'),D.equalTo(opM)):D.ref(FB.db,'entries');
+  FB.offO=D.onValue(qO,s=>{DB.orders=cleanList(toArr(s),cleanOrder);gotO=true;ready();sched()},lerr);
+  FB.offE=D.onValue(qE,s=>{DB.entries=cleanList(toArr(s),cleanEntry);gotE=true;ready();sched()},lerr);
 }
 function dataStop(){
   if(FB){[FB.offO,FB.offE].forEach(f=>{try{f&&f()}catch(e){}});FB.offO=FB.offE=null;FB.dataOn=false}
@@ -574,9 +602,15 @@ function setSession(s){SESSION=s;try{s?sessionStorage.setItem(SS_KEY,JSON.string
 const GATE_EMAIL='gate@'+ACCOUNT_DOMAIN;
 const BASE_USERS=[{k:'admin',user:'admin',role:'admin'},{k:1,user:'machine1',role:1},{k:2,user:'machine2',role:2},{k:3,user:'machine3',role:3},{k:4,user:'machine4',role:4}];
 const DEFAULT_PASS={admin:'admin123',1:'11111',2:'22222',3:'33333',4:'44444'};
-const USER_RE=/^[a-z0-9][a-z0-9._-]{2,29}$/;
-const roleLabel=r=>r==='admin'?'مدير عام':MNAME(r);
-let PROFILES=[], UM_TARGET='', UM_KIND='';
+const USER_RE=UNAME_RE;
+const roleLabel=r=>r==='admin'?'مدير عام':r==='sup'?'مشرف':MNAME(r);
+/* وصف الصلاحية للعرض: مدخل (ماكينة واحدة) / مشرف (يتابع الكل ويعدّل ما يُحدد) / مدير عام */
+function accDesc(lvl,m,edit){
+  if(lvl==='admin')return 'مدير عام — كل الصلاحيات';
+  if(lvl==='operator')return 'مدخل — '+MNAME(m)+' فقط';
+  return 'مشرف — يتابع كل الماكينات · '+((edit&&edit.length)?'يعدّل: '+edit.map(MNAME).join('، '):'عرض فقط');
+}
+let PROFILES=[], ACCESS=[], UM_TARGET='', UM_KIND='';
 
 /* ---------- تشفير كلمة سر الموافقة محلياً ---------- */
 const b64=u=>btoa(String.fromCharCode(...u));
@@ -636,34 +670,41 @@ function profListen(){
   if(!CLOUD||!FB||!isAdmin()||FB.profOn)return;
   FB.profOn=true;
   try{
+    /* profiles = حسابات قديمة (قبل نظام الدرجات) تُقرأ للترحيل فقط · access = الصلاحيات الحالية */
     FB.profOff=FB.onValue(FB.ref(FB.db,'profiles'),
       s=>{PROFILES=cleanList(toArr(s),cleanProfile);if(VIEW==='settings')sched()},
-      ()=>{PROFILES=null;if(VIEW==='settings')sched()});
+      ()=>{PROFILES=[];if(VIEW==='settings')sched()});
+    FB.accOff=FB.onValue(FB.ref(FB.db,'access'),
+      s=>{ACCESS=cleanList(toArr(s),cleanAccess);if(VIEW==='settings')sched()},
+      ()=>{ACCESS=null;if(VIEW==='settings')sched()});
   }catch(e){FB.profOn=false}
 }
 function profStop(){
-  if(FB){if(FB.profOff){try{FB.profOff()}catch(e){}}FB.profOn=false;FB.profOff=null}
-  PROFILES=[];
+  if(FB){[FB.profOff,FB.accOff].forEach(f=>{try{f&&f()}catch(e){}});FB.profOn=false;FB.profOff=null;FB.accOff=null}
+  PROFILES=[];ACCESS=[];
 }
-/* الدور من بريد الحسابات الأساسية، أو من ملف التعريف للحسابات المضافة */
+/* الدور: من سجل الصلاحيات access/{username} لو موجود، وإلا من اسم الحسابات الأساسية (admin / machine1–4) */
 async function resolveRole(user){
   const name=String(user.email||'').split('@')[0].toLowerCase();
   const baseRole=name==='admin'?'admin':(/^machine([1-4])$/.test(name)?Number(name.match(/^machine([1-4])$/)[1]):null);
-  try{
-    const p=(await FB.get(FB.ref(FB.db,'profiles/'+user.uid))).val();
-    if(p){
-      if(p.active===false)return {off:true};
-      const r=baseRole!==null?baseRole:(p.role==='admin'?'admin':Number(p.role));
-      if(r==='admin'||MACHINES.includes(r))return {role:r,user:p.user||name,displayName:p.displayName||''};
-    }
-  }catch(e){}
+  let a=null;
+  try{a=(await FB.get(FB.ref(FB.db,'access/'+name))).val()}catch(e){}
+  if(a&&typeof a==='object'){
+    if(a.active===false)return {off:true};
+    const dn=sStr(a.displayName,60);
+    if(a.role==='admin')return {role:'admin',displayName:dn};
+    if(a.role==='supervisor')return {role:'sup',edit:MACHINES.filter(k=>a.edit&&a.edit[k]===true),displayName:dn};
+    if(a.role==='operator'&&MACHINES.includes(Number(a.m)))return {role:Number(a.m),displayName:dn};
+    return {};
+  }
   if(baseRole!==null)return {role:baseRole};
+  try{if((await FB.get(FB.ref(FB.db,'profiles/'+user.uid))).val())return {legacy:true}}catch(e){}
   return {};
 }
 
 /* ---------- التحقق ---------- */
 function valUser(u){
-  if(!USER_RE.test(u))return 'اسم المستخدم: من 3 إلى 30 حرف إنجليزي صغير أو أرقام أو ( . _ - ) ويبدأ بحرف أو رقم';
+  if(!USER_RE.test(u))return 'اسم المستخدم: من 3 إلى 30 حرف إنجليزي صغير أو أرقام أو ( _ - ) ويبدأ بحرف أو رقم (بدون نقطة)';
   if(u==='admin'||u==='gate'||/^machine\d*$/.test(u))return 'هذا الاسم محجوز';
   return '';
 }
@@ -693,7 +734,7 @@ function userErrMsg(e){
     'auth/too-many-requests':'محاولات خاطئة كثيرة — انتظر قليلاً ثم أعد المحاولة','auth/network-request-failed':'تعذر الاتصال بالإنترنت'
   };
   if(m[c])return m[c];
-  if(/permission/i.test(c))return 'رفض Firebase الحفظ — تأكد من نشر قواعد Firebase الجديدة (firebase-rules-strict.json). لو كنت تضيف مستخدماً فأعد المحاولة بنفس الاسم وكلمة المرور.';
+  if(/permission/i.test(c))return 'رفض Firebase الحفظ — تأكد من نشر قواعد Firebase الجديدة (firebase-rules-roles.json). لو كنت تضيف مستخدماً فأعد المحاولة بنفس الاسم وكلمة المرور.';
   return 'تعذرت العملية ('+(c||'خطأ')+')';
 }
 const umErr=t=>{const el=$('#um-err');if(el)el.textContent=t};
@@ -708,28 +749,79 @@ const mActions=(go,label)=>'<div class="err-txt" id="um-err"></div><div class="a
 function userRows(){
   const rows=[];
   if(CLOUD){
-    BASE_USERS.forEach(b=>rows.push({id:'b:'+b.k,user:b.user,displayName:((PROFILES||[]).find(p=>p.user===b.user)||{}).displayName||'',uid:((PROFILES||[]).find(p=>p.user===b.user)||{}).id,role:b.role,base:true,active:true}));
-    (PROFILES||[]).forEach(p=>rows.push({id:'p:'+p.id,uid:p.id,user:p.user||'؟',displayName:p.displayName||'',role:p.role==='admin'?'admin':Number(p.role),active:p.active!==false}));
+    const A=ACCESS||[];
+    const mk=(user,base,def)=>{
+      const a=A.find(x=>x.id===user),lvl=a?a.role:def.lvl,m=a?a.m:def.m,edit=a?a.edit:[];
+      return {id:'u:'+user,user,displayName:a?a.displayName:'',lvl,m,edit,hasRec:!!a,base,active:a?a.active:true,
+        role:lvl==='admin'?'admin':lvl==='supervisor'?'sup':m,desc:accDesc(lvl,m,edit)};
+    };
+    BASE_USERS.forEach(b=>rows.push(mk(b.user,true,b.role==='admin'?{lvl:'admin',m:0}:{lvl:'operator',m:b.role})));
+    A.filter(a=>!BASE_USERS.some(b=>b.user===a.id)).forEach(a=>rows.push(mk(a.id,false,{})));
   }else{
     BASE_USERS.forEach(b=>{const a=DB.users[b.k];if(a)rows.push({id:'b:'+b.k,user:sStr(a.user,30),displayName:sStr(a.displayName,60),role:b.role,base:true,active:a.active!==false,weak:a.def===true||a.pass===DEFAULT_PASS[b.k]})});
     Object.keys(DB.users).filter(k=>k.charAt(0)==='x'&&ID_RE.test(k)).forEach(k=>{const a=DB.users[k];const role=a.role==='admin'?'admin':Number(a.role);if(role!=='admin'&&!MACHINES.includes(role))return;rows.push({id:'x:'+k,user:sStr(a.user,30),displayName:sStr(a.displayName,60),role,active:a.active!==false})});
   }
   return rows;
 }
+/* حسابات قديمة (قبل نظام الدرجات) لم تُرحَّل بعد إلى سجل الصلاحيات */
+function legacyPending(){
+  if(!CLOUD||!Array.isArray(PROFILES)||!Array.isArray(ACCESS))return [];
+  return PROFILES.filter(p=>UNAME_RE.test(p.user)&&!ACCESS.some(a=>a.id===p.user)&&!BASE_USERS.some(b=>b.user===p.user));
+}
 function usersHTML(){
-  const rows=userRows();
-  let h='<div class="card sec"><div class="sec-title"><h3>👥 المستخدمون وكلمات السر</h3><div class="actions" style="margin:0"><button class="btn primary sm" onclick="userAddModal()">➕ مستخدم جديد</button><button class="btn light sm" onclick="gateChangeModal()">🛡️ كلمة سر الموافقة</button></div></div>'+
-   '<div class="muted" style="margin-bottom:10px;line-height:1.9">أي إضافة أو تغيير كلمة سر أو تعطيل لمستخدم يحتاج <b>كلمة سر الموافقة</b>.'+(CLOUD?' الحسابات الأساسية (admin وmachine1–4) تتغير كلمة سرها فقط، أما الحسابات المضافة من هنا فيمكن تعطيلها أو حذف صلاحيتها.':'')+'</div>';
-  if(CLOUD&&PROFILES===null)h+='<div class="al md" style="margin-bottom:10px"><span class="ic">⚠️</span><span>تعذّرت قراءة الحسابات المضافة — انشر قواعد Firebase الجديدة (ملف firebase-rules-strict.json).</span></div>';
+  const rows=userRows(),lp=legacyPending();
+  let h='<div class="card sec"><div class="sec-title"><h3>👥 المستخدمون والصلاحيات</h3><div class="actions" style="margin:0"><button class="btn primary sm" onclick="userAddModal()">➕ مستخدم جديد</button><button class="btn light sm" onclick="gateChangeModal()">🛡️ كلمة سر الموافقة</button></div></div>'+
+   '<div class="muted" style="margin-bottom:10px;line-height:1.9">أي إضافة أو تعديل صلاحيات أو تغيير كلمة سر أو تعطيل يحتاج <b>كلمة سر الموافقة</b>. '+(CLOUD?'<b>الدرجات:</b> مدخل بيانات (ماكينة واحدة فقط) · مشرف (يتابع كل الماكينات ويعدّل ما تحدده له) · مدير عام (كل شيء). تعديل الصلاحيات يسري فوراً على المستخدم وهو داخل البرنامج.':'')+'</div>';
+  if(CLOUD&&ACCESS===null)h+='<div class="al md" style="margin-bottom:10px"><span class="ic">⚠️</span><span>تعذّرت قراءة سجل الصلاحيات — انشر قواعد Firebase الجديدة (ملف firebase-rules-roles.json).</span></div>';
+  if(lp.length)h+='<div class="al md" style="margin-bottom:10px"><span class="ic">🔁</span><span style="flex:1">يوجد '+lp.length+' حساب قديم لم تُرحَّل صلاحياته ('+lp.map(x=>esc(x.user)).join('، ')+') ولن يستطيع الدخول قبل الترحيل.</span><button class="btn primary sm" onclick="migrateModal()">ترحيل الآن</button></div>';
   if(!CLOUD&&!DB.gate)h+='<div class="al lo" style="margin-bottom:10px"><span class="ic">🛡️</span><span>لم تُعيَّن كلمة سر الموافقة بعد — ستُطلب منك عند أول عملية.</span></div>';
-  h+='<div class="tw"><table style="min-width:560px"><thead><tr><th>المستخدم</th><th>الصلاحية</th><th>الحالة</th><th></th></tr></thead><tbody>'+
-   rows.map(r=>'<tr><td class="l"><b>'+esc(r.displayName||r.user)+'</b><div class="muted ltr" style="font-size:11px">'+esc(r.user)+'</div>'+(r.base?' <span class="chip" style="margin:0">أساسي</span>':'')+(r.weak?'<div class="wn">⚠ كلمة السر افتراضية — غيّرها</div>':'')+'</td>'+
-     '<td>'+esc(roleLabel(r.role))+'</td>'+
+  h+='<div class="tw"><table style="min-width:640px"><thead><tr><th>المستخدم</th><th>الصلاحية</th><th>الحالة</th><th></th></tr></thead><tbody>'+
+   rows.map(r=>{
+     const idq=esc(r.id),locked=CLOUD&&r.user==='admin';
+     return '<tr><td class="l"><b>'+esc(r.displayName||r.user)+'</b><div class="muted ltr" style="font-size:11px">'+esc(r.user)+'</div>'+(r.base?' <span class="chip" style="margin:0">أساسي</span>':'')+(r.weak?'<div class="wn">⚠ كلمة السر افتراضية — غيّرها</div>':'')+'</td>'+
+     '<td class="l">'+esc(r.desc||roleLabel(r.role))+'</td>'+
      '<td>'+(r.active?'<span class="badge st-new">نشط</span>':'<span class="badge st-err">معطّل</span>')+'</td>'+
-     '<td>'+(r.uid||!CLOUD?'<button class="btn light sm" onclick="userNameModal(\''+esc(r.id)+'\')">✏️ الاسم الظاهر</button> ':'')+'<button class="btn light sm" onclick="userPassModal(\''+esc(r.id)+'\')">🔑 كلمة السر</button>'+
-     (r.base?'':' <button class="btn light sm" onclick="userStatusModal(\''+esc(r.id)+'\',\'toggle\')">'+(r.active?'⏸ تعطيل':'▶ تفعيل')+'</button> <button class="btn danger sm" onclick="userStatusModal(\''+esc(r.id)+'\',\'del\')">🗑 حذف</button>')+'</td></tr>').join('')+
+     '<td><button class="btn light sm" onclick="userNameModal(\''+idq+'\')">✏️ الاسم</button> '+
+     (CLOUD&&!locked?'<button class="btn primary sm" onclick="userRoleModal(\''+idq+'\')">🎚️ الصلاحيات</button> ':'')+
+     '<button class="btn light sm" onclick="userPassModal(\''+idq+'\')">🔑 كلمة السر</button>'+
+     (locked||(!CLOUD&&r.base)?'':' <button class="btn light sm" onclick="userStatusModal(\''+idq+'\',\'toggle\')">'+(r.active?'⏸ تعطيل':'▶ تفعيل')+'</button>')+
+     (r.base?'':' <button class="btn danger sm" onclick="userStatusModal(\''+idq+'\',\'del\')">🗑 حذف</button>')+'</td></tr>';
+   }).join('')+
    '</tbody></table></div></div>';
   return h;
+}
+
+/* ---------- حقول الصلاحيات (مشتركة بين الإضافة والتعديل) ---------- */
+function permFieldsHTML(cur){
+  cur=cur||{lvl:'operator',m:1,edit:[]};
+  return '<label class="f">مستوى الصلاحية<select id="pr-l" onchange="permSync()">'+
+    [['operator','مدخل بيانات — ماكينة واحدة فقط'],['supervisor','مشرف — يتابع كل الماكينات ويعدّل ما تحدده'],['admin','مدير عام — كل الصلاحيات']].map(x=>'<option value="'+x[0]+'"'+(cur.lvl===x[0]?' selected':'')+'>'+x[1]+'</option>').join('')+'</select></label>'+
+    '<label class="f" id="pr-mw">الماكينة المسموح بها<select id="pr-m">'+MACHINES.map(m=>'<option value="'+m+'"'+(cur.m===m?' selected':'')+'>'+MNAME(m)+'</option>').join('')+'</select></label>'+
+    '<div id="pr-ew" style="font-weight:700;font-size:13.5px;color:#334155">الماكينات التي يستطيع التعديل عليها <span class="muted">(يتابع الكل دائماً)</span><div class="actions" style="margin:6px 0 0">'+
+    MACHINES.map(m=>'<label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="pr-e'+m+'"'+((cur.edit||[]).includes(m)?' checked':'')+'> '+MNAME(m)+'</label>').join('')+'</div></div>';
+}
+function permSync(){
+  const l=$('#pr-l').value,a=$('#pr-mw'),b=$('#pr-ew');
+  if(a)a.style.display=l==='operator'?'':'none';
+  if(b)b.style.display=l==='supervisor'?'':'none';
+}
+function permRead(){
+  const lvl=$('#pr-l').value,m=Number($('#pr-m').value),edit=MACHINES.filter(x=>$('#pr-e'+x).checked);
+  if(!['operator','supervisor','admin'].includes(lvl))return {err:'اختر مستوى الصلاحية'};
+  if(lvl==='operator'&&!MACHINES.includes(m))return {err:'اختر الماكينة'};
+  return {lvl,m:lvl==='operator'?m:0,edit:lvl==='supervisor'?edit:[]};
+}
+/* كتابة سجل الصلاحيات عبر حساب الموافقة. لو المستخدم أساسي وليس له سجل بعد، يُنشأ له سجل كامل */
+function accWrite(g,r,patch){
+  const d=Object.assign({},patch);
+  if(!r.hasRec){
+    if(d.role==null)d.role=r.lvl;
+    if(d.role==='operator'&&d.m==null)d.m=r.m;
+    if(r.displayName&&d.displayName==null)d.displayName=r.displayName;
+    if(d.active==null)d.active=r.active!==false;
+    d.created=new Date().toISOString();d.by=sStr(whoName(),80);
+  }
+  return FB.mods.D.update(FB.mods.D.ref(g.db,'access/'+r.user),d);
 }
 
 /* ---------- إضافة مستخدم ---------- */
@@ -738,15 +830,18 @@ function userAddModal(){
   openModal('<h3>➕ مستخدم جديد</h3><div class="fgrid" style="grid-template-columns:1fr">'+
    '<label class="f">الاسم الظاهر بالعربية<input type="text" id="nu-name" autocomplete="name" placeholder="مثال: أحمد محمد"></label>'+
    '<label class="f">اسم المستخدم (إنجليزي)<input type="text" id="nu-u" autocomplete="off" autocapitalize="off" placeholder="مثال: ahmed" style="direction:ltr;text-align:right"></label>'+
-   '<label class="f">الصلاحية<select id="nu-r">'+MACHINES.map(m=>'<option value="'+m+'">'+MNAME(m)+' (يعدّل ماكينته فقط)</option>').join('')+'<option value="admin">مدير عام (يعدّل كل شيء)</option></select></label>'+
+   (CLOUD?permFieldsHTML():'<label class="f">الصلاحية<select id="nu-r">'+MACHINES.map(m=>'<option value="'+m+'">'+MNAME(m)+' (يعدّل ماكينته فقط)</option>').join('')+'<option value="admin">مدير عام (يعدّل كل شيء)</option></select></label>')+
    '<label class="f">كلمة المرور (8 خانات على الأقل، حروف وأرقام)<input type="password" id="nu-p" autocomplete="new-password"></label>'+
    '<label class="f">تأكيد كلمة المرور<input type="password" id="nu-p2" autocomplete="new-password"></label>'+
    gateFieldHTML()+'</div>'+mActions('userAddGo()','إضافة'));
+  if(CLOUD)permSync();
 }
 async function userAddGo(){
   if(!isAdmin())return;
-  const u=$('#nu-u').value.trim().toLowerCase(),displayName=$('#nu-name').value.trim(),r=$('#nu-r').value,p=$('#nu-p').value,p2=$('#nu-p2').value,gp=$('#g-pw').value;
-  const role=r==='admin'?'admin':Number(r);
+  const u=$('#nu-u').value.trim().toLowerCase(),displayName=$('#nu-name').value.trim(),p=$('#nu-p').value,p2=$('#nu-p2').value,gp=$('#g-pw').value;
+  let role=null,perm=null;
+  if(CLOUD){perm=permRead();if(perm.err)return umErr(perm.err)}
+  else{const r=$('#nu-r').value;role=r==='admin'?'admin':Number(r)}
   const bad=(!displayName?'اكتب الاسم الظاهر بالعربية':(displayName.length>60?'الاسم الظاهر يجب ألا يزيد عن 60 حرفاً':''))||valUser(u)||valPass(p,p2,u)||(gp?'':'اكتب كلمة سر الموافقة');
   if(bad)return umErr(bad);
   umErr('');umBusy(true);
@@ -757,26 +852,87 @@ async function userAddGo(){
       const M=FB.mods,email=u+'@'+ACCOUNT_DOMAIN;
       g=await secApp();
       await gateSignIn(g,gp);                         // تحقق السيرفر من كلمة سر الموافقة
-      if((PROFILES||[]).some(x=>String(x.user).toLowerCase()===u))throw {code:'dup'};
+      if((ACCESS||[]).some(x=>x.id===u)||(PROFILES||[]).some(x=>String(x.user).toLowerCase()===u))throw {code:'dup'};
       g2=await secApp();
-      let uidNew;
-      try{uidNew=(await M.U.createUserWithEmailAndPassword(g2.auth,email,p)).user.uid}
+      try{await M.U.createUserWithEmailAndPassword(g2.auth,email,p)}
       catch(e){
         /* حساب موجود بدون صلاحيات (مثلاً محاولة سابقة فشلت): لو كلمة المرور مطابقة نربطه بدل ما نضيّعه */
         if(String(e&&e.code)!=='auth/email-already-in-use')throw e;
-        try{uidNew=(await M.U.signInWithEmailAndPassword(g2.auth,email,p)).user.uid}catch(e2){throw {code:'orphan-pw'}}
+        try{await M.U.signInWithEmailAndPassword(g2.auth,email,p)}catch(e2){throw {code:'orphan-pw'}}
       }
-      await M.D.set(M.D.ref(g.db,'profiles/'+uidNew),{user:u,displayName,role,active:true,created:new Date().toISOString(),by:whoName()});
+      const rec={role:perm.lvl,displayName,active:true,created:new Date().toISOString(),by:sStr(whoName(),80)};
+      if(perm.lvl==='operator')rec.m=perm.m;
+      if(perm.lvl==='supervisor'&&perm.edit.length){rec.edit={};perm.edit.forEach(x=>rec.edit[x]=true)}
+      await M.D.set(M.D.ref(g.db,'access/'+u),rec);
+      role=perm.lvl==='admin'?'admin':perm.lvl==='supervisor'?'sup':perm.m;
     }else{
       await gateCheckLocal(gp);
       if(Object.values(DB.users).some(a=>String(a.user).toLowerCase()===u))throw {code:'dup'};
       const na={user:u,displayName,role,active:true};await localSetPw(na,p);
       DB.users[uid('x')]=na;persist();
     }
-    auditLog('مستخدم جديد',displayName+' ('+u+') · '+roleLabel(role));
+    auditLog('مستخدم جديد',displayName+' ('+u+') · '+(CLOUD?accDesc(perm.lvl,perm.m,perm.edit):roleLabel(role)));
     closeModal();render();toast('تمت إضافة المستخدم «'+displayName+'» ✓','ok');
   }catch(e){umErr(userErrMsg(e))}
   finally{if(g)g.done();if(g2)g2.done();umBusy(false)}
+}
+
+/* ---------- تعديل صلاحيات مستخدم (في أي وقت) ---------- */
+function userRoleModal(id){
+  if(!isAdmin()||!CLOUD)return;
+  const r=userRows().find(x=>x.id===id);if(!r||r.user==='admin')return;
+  UM_TARGET=id;
+  openModal('<h3>🎚️ صلاحيات المستخدم</h3><div class="muted" style="margin-bottom:10px">المستخدم: <b>'+esc(r.displayName||r.user)+'</b> <span class="ltr">('+esc(r.user)+')</span><br>الحالية: '+esc(r.desc)+'</div><div class="fgrid" style="grid-template-columns:1fr">'+
+   permFieldsHTML({lvl:r.lvl,m:r.m||1,edit:r.edit})+gateFieldHTML()+'</div>'+
+   '<div class="muted" style="margin-top:8px;font-size:12.5px;line-height:1.8">يسري التعديل فوراً، حتى لو كان المستخدم داخل البرنامج الآن.</div>'+mActions('userRoleGo()','حفظ الصلاحيات'));
+  permSync();
+}
+async function userRoleGo(){
+  if(!isAdmin()||!CLOUD)return;
+  const r=userRows().find(x=>x.id===UM_TARGET);if(!r||r.user==='admin')return;
+  const perm=permRead(),gp=$('#g-pw').value;
+  if(perm.err)return umErr(perm.err);
+  if(!gp)return umErr('اكتب كلمة سر الموافقة');
+  const me=FB&&FB.auth.currentUser?String(FB.auth.currentUser.email||'').split('@')[0].toLowerCase():'';
+  if(me===r.user&&perm.lvl!=='admin')return umErr('لا يمكنك تخفيض صلاحيات حسابك الحالي');
+  umErr('');umBusy(true);let g=null;
+  try{
+    g=await secApp();await gateSignIn(g,gp);
+    const edit=perm.lvl==='supervisor'&&perm.edit.length?Object.fromEntries(perm.edit.map(x=>[x,true])):null;
+    await accWrite(g,r,{role:perm.lvl,m:perm.lvl==='operator'?perm.m:null,edit});
+    auditLog('تعديل صلاحيات','«'+r.user+'»: '+r.desc+' ← '+accDesc(perm.lvl,perm.m,perm.edit));
+    closeModal();render();toast('تم حفظ الصلاحيات ✓','ok');
+  }catch(e){umErr(userErrMsg(e))}
+  finally{if(g)g.done();umBusy(false)}
+}
+
+/* ---------- ترحيل الحسابات القديمة (profiles) إلى نظام الصلاحيات الجديد ---------- */
+function migrateModal(){
+  if(!isAdmin()||!CLOUD)return;
+  const lp=legacyPending();if(!lp.length)return toast('لا توجد حسابات قديمة للترحيل','ok');
+  openModal('<h3>🔁 ترحيل الحسابات القديمة</h3><div class="muted" style="margin-bottom:10px;line-height:1.9">سيُنقل كل حساب بنفس صلاحيته الحالية (مدير عام أو مدخل لماكينته)، وبعدها تقدر تعدّلها من «الصلاحيات».</div><ul style="margin:0 0 12px;padding-inline-start:20px;line-height:1.9">'+
+    lp.map(p=>'<li><b>'+esc(p.displayName||p.user)+'</b> <span class="ltr muted">('+esc(p.user)+')</span> — '+esc(p.role==='admin'?'مدير عام':'مدخل — '+MNAME(p.role))+'</li>').join('')+'</ul>'+
+    '<div class="fgrid" style="grid-template-columns:1fr">'+gateFieldHTML()+'</div>'+mActions('migrateGo()','ترحيل'));
+}
+async function migrateGo(){
+  if(!isAdmin()||!CLOUD)return;
+  const lp=legacyPending(),gp=$('#g-pw').value;if(!lp.length)return closeModal();
+  if(!gp)return umErr('اكتب كلمة سر الموافقة');
+  umErr('');umBusy(true);let g=null;
+  try{
+    g=await secApp();await gateSignIn(g,gp);
+    const now=new Date().toISOString(),upd={};
+    lp.forEach(p=>{
+      const rec={role:p.role==='admin'?'admin':'operator',displayName:p.displayName||'',active:p.active!==false,created:now,by:sStr(whoName(),80)};
+      if(p.role!=='admin')rec.m=p.role;
+      if(!rec.displayName)delete rec.displayName;
+      upd['access/'+p.user]=rec;
+    });
+    await FB.mods.D.update(FB.mods.D.ref(g.db),upd);
+    auditLog('ترحيل حسابات قديمة',lp.length+' حساب: '+lp.map(x=>x.user).join('، '));
+    closeModal();render();toast('تم ترحيل '+lp.length+' حساب ✓','ok');
+  }catch(e){umErr(userErrMsg(e))}
+  finally{if(g)g.done();umBusy(false)}
 }
 
 /* ---------- تعديل الاسم الظاهر للمستخدم ---------- */
@@ -796,10 +952,8 @@ async function userNameGo(){
   umErr('');umBusy(true);let g=null;
   try{
     if(CLOUD){
-      if(!r.uid)throw {code:'no-profile'};
       g=await secApp();await gateSignIn(g,gp);
-      await FB.mods.D.set(FB.mods.D.ref(g.db,'profiles/'+r.uid+'/displayName'),displayName);
-      const p=(PROFILES||[]).find(x=>x.id===r.uid);if(p)p.displayName=displayName;
+      await accWrite(g,r,{displayName});
     }else{
       await gateCheckLocal(gp);
       const k=UM_TARGET.slice(2);if(!DB.users[k])throw {code:'error'};
@@ -807,7 +961,7 @@ async function userNameGo(){
     }
     auditLog('تعديل الاسم الظاهر',r.user+' ← '+displayName);
     closeModal();render();toast('تم حفظ الاسم الظاهر ✓','ok');
-  }catch(e){umErr(String(e&&e.code)==='no-profile'?'هذا المستخدم الأساسي لا يملك ملف تعريف قابلًا للتعديل من هذه الشاشة.':'تعذر حفظ الاسم: '+userErrMsg(e))}
+  }catch(e){umErr('تعذر حفظ الاسم: '+userErrMsg(e))}
   finally{if(g)g.done();umBusy(false)}
 }
 
@@ -816,7 +970,7 @@ function userPassModal(id){
   if(!isAdmin())return;
   const r=userRows().find(x=>x.id===id);if(!r)return;
   UM_TARGET=id;
-  openModal('<h3>🔑 تغيير كلمة السر</h3><div class="muted" style="margin-bottom:10px">المستخدم: <b class="ltr">'+esc(r.user)+'</b> — '+esc(roleLabel(r.role))+'</div><div class="fgrid" style="grid-template-columns:1fr">'+
+  openModal('<h3>🔑 تغيير كلمة السر</h3><div class="muted" style="margin-bottom:10px">المستخدم: <b class="ltr">'+esc(r.user)+'</b> — '+esc(r.desc||roleLabel(r.role))+'</div><div class="fgrid" style="grid-template-columns:1fr">'+
    (CLOUD?'<label class="f">كلمة المرور الحالية<input type="password" id="np-c" autocomplete="off"></label>':'')+
    '<label class="f">كلمة المرور الجديدة (8 خانات على الأقل، حروف وأرقام)<input type="password" id="np-p" autocomplete="new-password"></label>'+
    '<label class="f">تأكيد كلمة المرور الجديدة<input type="password" id="np-p2" autocomplete="new-password"></label>'+
@@ -855,10 +1009,10 @@ async function userPassGo(){
   finally{if(g)g.done();if(g2)g2.done();umBusy(false)}
 }
 
-/* ---------- تعطيل / تفعيل / حذف مستخدم مضاف ---------- */
+/* ---------- تعطيل / تفعيل / حذف مستخدم ---------- */
 function userStatusModal(id,kind){
   if(!isAdmin())return;
-  const r=userRows().find(x=>x.id===id);if(!r||r.base)return;
+  const r=userRows().find(x=>x.id===id);if(!r||(r.base&&kind==='del')||(CLOUD&&r.user==='admin'))return;
   UM_TARGET=id;UM_KIND=kind;
   const msg=kind==='del'?'حذف المستخدم «'+r.user+'» نهائياً؟'+(CLOUD?' (تُسحب صلاحيته فوراً؛ والاسم يبقى محجوزاً في Firebase)':''):(r.active?'تعطيل المستخدم «'+r.user+'»؟ لن يستطيع الدخول حتى يُفعَّل.':'تفعيل المستخدم «'+r.user+'»؟');
   openModal('<h3>'+(kind==='del'?'🗑 حذف مستخدم':r.active?'⏸ تعطيل مستخدم':'▶ تفعيل مستخدم')+'</h3><p style="margin:0 0 12px;line-height:1.9">'+esc(msg)+'</p><div class="fgrid" style="grid-template-columns:1fr">'+gateFieldHTML()+'</div>'+
@@ -866,7 +1020,7 @@ function userStatusModal(id,kind){
 }
 async function userStatusGo(){
   if(!isAdmin())return;
-  const r=userRows().find(x=>x.id===UM_TARGET);if(!r||r.base)return;
+  const r=userRows().find(x=>x.id===UM_TARGET);if(!r||(r.base&&UM_KIND==='del')||(CLOUD&&r.user==='admin'))return;
   const gp=$('#g-pw').value;if(!gp)return umErr('اكتب كلمة سر الموافقة');
   umErr('');umBusy(true);
   let g=null;
@@ -874,8 +1028,8 @@ async function userStatusGo(){
     if(CLOUD){
       if(!FB)throw {code:'auth/network-request-failed'};
       const M=FB.mods;g=await secApp();await gateSignIn(g,gp);
-      const rf=M.D.ref(g.db,'profiles/'+r.uid);
-      if(UM_KIND==='del')await M.D.remove(rf);else await M.D.update(rf,{active:!r.active});
+      if(UM_KIND==='del')await M.D.remove(M.D.ref(g.db,'access/'+r.user));
+      else await accWrite(g,r,{active:!r.active});
     }else{
       await gateCheckLocal(gp);
       const k=UM_TARGET.slice(2);
@@ -970,9 +1124,15 @@ function dailySeries(days,metric){
 
 /* ============== الصلاحيات ============== */
 const myUidNow=()=>CLOUD&&FB&&FB.auth&&FB.auth.currentUser?FB.auth.currentUser.uid:'';
+/* الأدوار: 'admin' مدير عام · 'sup' مشرف (يرى كل الماكينات ويعدّل ما تحدده له الإدارة) · رقم 1–4 مدخل بيانات لماكينة واحدة فقط */
 const isAdmin=()=>!!SESSION&&SESSION.role==='admin';
-const canEdit=m=>!!SESSION&&(SESSION.role==='admin'||SESSION.role===m);
-const whoName=()=>!SESSION?'':(SESSION.displayName|| (SESSION.role==='admin'?'المدير العام':MNAME(SESSION.role)));
+const isSup=()=>!!SESSION&&SESSION.role==='sup';
+const isOp=()=>!!SESSION&&typeof SESSION.role==='number';
+const canEdit=m=>!!SESSION&&(SESSION.role==='admin'||SESSION.role===m||(SESSION.role==='sup'&&Array.isArray(SESSION.edit)&&SESSION.edit.includes(m)));
+const canView=m=>!SESSION||SESSION.role==='admin'||SESSION.role==='sup'||SESSION.role===m;
+const visMachines=()=>MACHINES.filter(canView);
+const homeView=()=>isOp()?SESSION.role:'dash';
+const whoName=()=>!SESSION?'':(SESSION.displayName|| (SESSION.role==='admin'?'المدير العام':SESSION.role==='sup'?'مشرف':MNAME(SESSION.role)));
 
 /* ============== واجهة عامة ============== */
 let toastT;
@@ -1001,7 +1161,7 @@ function confirmBox(msg,cb,okLabel,word){
     (word?'<label class="f" style="margin-bottom:14px">اكتب «'+esc(word)+'» للتأكيد<input type="text" id="cf-w" autocomplete="off" oninput="$(\'#cf-ok\').disabled=this.value.trim()!==CF_WORD"></label>':'')+
     '<div class="actions"><button class="btn danger" id="cf-ok"'+(word?' disabled':'')+' onclick="const f=CONFIRM_CB;closeModal();f&&f()">'+esc(okLabel||'تأكيد')+'</button><button class="btn light" onclick="closeModal()">إلغاء</button></div>');
 }
-function go(v){if(v==='settings'&&!isAdmin())v='dash';VIEW=v;EDITING=null;SHOWALL=false;OF={q:'',st:'all'};LOGF={o:'',from:'',to:'',q:''};render();window.scrollTo({top:0,behavior:'smooth'})}
+function go(v){if(v==='settings'&&!isAdmin())v=homeView();VIEW=v;EDITING=null;SHOWALL=false;OF={q:'',st:'all'};LOGF={o:'',from:'',to:'',q:''};render();window.scrollTo({top:0,behavior:'smooth'})}
 
 /* ============== الدخول ============== */
 function loginModal(msg){
@@ -1114,15 +1274,19 @@ function restoreForm(s){
   if(s.focus){const x=$('#'+s.focus);if(x){x.focus();try{const l=x.value.length;x.setSelectionRange(l,l)}catch(e){}}}
 }
 function renderTabs(){
-  let h='<button class="tab '+(VIEW==='dash'?'on':'')+'" onclick="go(\'dash\')">📊 لوحة المتابعة</button>';
+  let h=isOp()?'':'<button class="tab '+(VIEW==='dash'?'on':'')+'" onclick="go(\'dash\')">📊 لوحة المتابعة</button>';
   for(const m of MACHINES){
+    if(!canView(m))continue;
     h+='<button class="tab '+(VIEW===m?'on':'')+'" style="--c:'+MCOL[m]+'" onclick="go('+m+')"><span class="dot"></span>'+MNAME(m)+(canEdit(m)?' <span class="pen">✎</span>':'')+'</button>';
   }
   if(isAdmin())h+='<button class="tab '+(VIEW==='settings'?'on':'')+'" onclick="go(\'settings\')">⚙️ الإدارة</button>';
   $('#tabs').innerHTML=h;
 }
 function render(keep){
-  if(VIEW==='settings'&&!isAdmin())VIEW='dash';
+  /* حراسة الواجهة: كل مستخدم يرى فقط ما تسمح به صلاحياته */
+  if(SESSION&&!isAdmin()){
+    if(VIEW==='settings'||(isOp()&&VIEW==='dash')||(typeof VIEW==='number'&&!canView(VIEW)))VIEW=homeView();
+  }else if(!SESSION&&VIEW==='settings')VIEW='dash';
   const snap=keep?snapForm():null;
   const qf=!!(keep&&document.activeElement&&document.activeElement.id==='lg-q');
   renderHeader();renderTabs();
@@ -1292,7 +1456,7 @@ function machineHTML(m){
 
   /* نموذج الإدخال */
   if(!ce){
-    h+='<div class="sec">'+lockedHTML('الإدخال والتعديل متاح لمشغّل '+MNAME(m)+' أو للمدير العام فقط')+'</div>';
+    h+=SESSION?'<div class="sec"><div class="al lo"><span class="ic">👁️</span><span>عرض فقط — ليس لديك صلاحية التعديل على '+MNAME(m)+'</span></div></div>':'<div class="sec">'+lockedHTML('سجّل الدخول لإدخال البيانات')+'</div>';
   }else if(!os.length){
     h+='<div class="card sec"><div class="empty">لا توجد أوامر شغل لهذه الماكينة بعد — أضف أمراً جديداً للبدء.</div></div>';
   }else{
@@ -1923,7 +2087,7 @@ function fcHTML(o){
 function buildAlerts(){
   const out=[],today=todayStr(),st=statsBy(addDays(today,-6),today),st1=statsBy(today,today);
   const now=new Date(),hr=now.getHours(),notFri=now.getDay()!==5;
-  for(const m of MACHINES){
+  for(const m of visMachines()){
     const s=st[m],prod=s.g+s.b;
     if(prod>=5000){
       const d=s.b/prod*100;
@@ -2132,7 +2296,7 @@ function restoreHTML(){
 /* ============== التقارير (واتساب / طباعة) ============== */
 function reportData(from,to){
   const st=statsBy(from,to);
-  const rows=MACHINES.map(m=>{
+  const rows=visMachines().map(m=>{
     const s=st[m];let sg=0,sb=0;
     for(const o of ordersOf(m)){
       sg+=o.og||0;sb+=o.ob||0;
