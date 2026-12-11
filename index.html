@@ -319,7 +319,7 @@ body.dark .cat .tr{background:#223532}
 
 <div class="wrap tabs-wrap"><nav class="tabs" id="tabs"></nav></div>
 <main class="wrap" id="view"></main>
-<footer id="foot">البيانات محفوظة داخل هذا المتصفح على هذا الجهاز · استخدم «النسخ الاحتياطي» من صفحة الإدارة بشكل دوري</footer>
+<footer id="foot">البيانات محفوظة داخل هذا المتصفح على هذا الجهاز</footer>
 
 <div id="modal-root"></div>
 <div id="toast"></div>
@@ -1001,7 +1001,7 @@ function confirmBox(msg,cb,okLabel,word){
     (word?'<label class="f" style="margin-bottom:14px">اكتب «'+esc(word)+'» للتأكيد<input type="text" id="cf-w" autocomplete="off" oninput="$(\'#cf-ok\').disabled=this.value.trim()!==CF_WORD"></label>':'')+
     '<div class="actions"><button class="btn danger" id="cf-ok"'+(word?' disabled':'')+' onclick="const f=CONFIRM_CB;closeModal();f&&f()">'+esc(okLabel||'تأكيد')+'</button><button class="btn light" onclick="closeModal()">إلغاء</button></div>');
 }
-function go(v){VIEW=v;EDITING=null;SHOWALL=false;OF={q:'',st:'all'};LOGF={o:'',from:'',to:'',q:''};render();window.scrollTo({top:0,behavior:'smooth'})}
+function go(v){if(v==='settings'&&!isAdmin())v='dash';VIEW=v;EDITING=null;SHOWALL=false;OF={q:'',st:'all'};LOGF={o:'',from:'',to:'',q:''};render();window.scrollTo({top:0,behavior:'smooth'})}
 
 /* ============== الدخول ============== */
 function loginModal(msg){
@@ -1122,6 +1122,7 @@ function renderTabs(){
   $('#tabs').innerHTML=h;
 }
 function render(keep){
+  if(VIEW==='settings'&&!isAdmin())VIEW='dash';
   const snap=keep?snapForm():null;
   const qf=!!(keep&&document.activeElement&&document.activeElement.id==='lg-q');
   renderHeader();renderTabs();
@@ -1140,7 +1141,7 @@ function render(keep){
     return;
   }
   if(VIEW==='dash')v.innerHTML=dashHTML();
-  else if(VIEW==='settings')v.innerHTML=isAdmin()?settingsHTML():lockedHTML('صفحة الإدارة للمدير العام فقط');
+  else if(VIEW==='settings'&&isAdmin())v.innerHTML=settingsHTML();
   else{v.innerHTML=machineHTML(VIEW);if(canEdit(VIEW)){afterMachineRender(VIEW);restoreForm(snap)}}
   if(qf){const x=$('#lg-q');if(x){x.focus();try{const l=x.value.length;x.setSelectionRange(l,l)}catch(e){}}}
 }
