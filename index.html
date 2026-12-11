@@ -225,8 +225,22 @@ body.pr .modal{box-shadow:none;max-width:none;max-height:none;overflow:visible;p
 .sr:hover{background:#f5f7ff}
 .sr b{direction:ltr}
 .pbar{height:8px;border-radius:99px;background:#e2e8f0;overflow:hidden;min-width:70px}
-.pbar i{display:block;height:100%;background:var(--brand);border-radius:99px}\n.audit-tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:9px;margin:10px 0}.audit-status{padding:9px 12px;border-radius:11px;font-size:12.5px;font-weight:700;margin:8px 0}.audit-status.ok{background:#ecfdf5;color:#047857}.audit-status.warn{background:#fffbeb;color:#92400e}.audit-status.bad{background:#fff1f2;color:#9f1239}
+.pbar i{display:block;height:100%;background:var(--brand);border-radius:99px}
+.audit-tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:9px;margin:10px 0}.audit-status{padding:9px 12px;border-radius:11px;font-size:12.5px;font-weight:700;margin:8px 0}.audit-status.ok{background:#ecfdf5;color:#047857}.audit-status.warn{background:#fffbeb;color:#92400e}.audit-status.bad{background:#fff1f2;color:#9f1239}
 @media print{.noprint{display:none!important}}
+.ofil{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 12px}
+.ofil input[type=text]{max-width:240px;padding:7px 12px}
+.ofil .seg{flex-wrap:wrap}
+.netbar{position:sticky;top:0;z-index:45;background:#b45309;color:#fff;text-align:center;font-weight:700;font-size:13.5px;padding:7px 12px}
+.cmp{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+.cmp .it{border-radius:14px;padding:12px 14px;background:#f6faf9;border:1px solid var(--line)}
+.cmp .it .l{font-size:12.5px;color:var(--muted);font-weight:700}
+.cmp .it .v{font-size:21px;font-weight:800;font-variant-numeric:tabular-nums}
+.cmp .it .s{font-size:12px;color:var(--muted)}
+.dlt{font-size:12.5px;font-weight:800}.dlt.up{color:#059669}.dlt.dn{color:#e11d48}.dlt.eq{color:#64748b}
+.chk-list{display:grid;gap:6px;margin-top:10px}
+body.dark .cmp .it,body.dark .netbar{border-color:var(--line)}
+body.dark .cmp .it{background:#0f1c1a}
 </style>
 <style id="v2-theme">
 :root{--bg:#f3f6f4;--brand:#0f766e;--ink:#10201e;--muted:#5d6f6b;--line:#e1e9e6;--shadow:0 1px 2px rgba(16,32,30,.05),0 12px 30px -12px rgba(16,32,30,.16)}
@@ -427,6 +441,7 @@ function niceMax(v){
 
 /* ============== البيانات ============== */
 let DB, SESSION=null, VIEW='dash', RANGE=14, EDITING=null, SHOWALL=false, SEL={}, LASTDATE=null, MEMORY_ONLY=false, CONFIRM_CB=null;
+let OF={q:'',st:'all'}, INTEG=null;
 let METRIC='prod', LOGF={o:'',from:'',to:'',q:''}, ALL_AL=false, CF_WORD='';
 
 function seed(){
@@ -986,7 +1001,7 @@ function confirmBox(msg,cb,okLabel,word){
     (word?'<label class="f" style="margin-bottom:14px">اكتب «'+esc(word)+'» للتأكيد<input type="text" id="cf-w" autocomplete="off" oninput="$(\'#cf-ok\').disabled=this.value.trim()!==CF_WORD"></label>':'')+
     '<div class="actions"><button class="btn danger" id="cf-ok"'+(word?' disabled':'')+' onclick="const f=CONFIRM_CB;closeModal();f&&f()">'+esc(okLabel||'تأكيد')+'</button><button class="btn light" onclick="closeModal()">إلغاء</button></div>');
 }
-function go(v){VIEW=v;EDITING=null;SHOWALL=false;LOGF={o:'',from:'',to:'',q:''};render();window.scrollTo({top:0,behavior:'smooth'})}
+function go(v){VIEW=v;EDITING=null;SHOWALL=false;OF={q:'',st:'all'};LOGF={o:'',from:'',to:'',q:''};render();window.scrollTo({top:0,behavior:'smooth'})}
 
 /* ============== الدخول ============== */
 function loginModal(msg){
@@ -1300,7 +1315,36 @@ function machineHTML(m){
   }
 
   /* كروت الأوامر */
-  h+='<div class="sec"><div class="sec-title"><h3>أوامر الشغل</h3></div><div class="grid ocards">';
+  h+='<div class="sec"><div class="sec-title"><h3>أوامر الشغل</h3></div>'+(os.length>3?ordersFilterHTML(m):'')+'<div class="grid ocards" id="oc-box">'+ordersListHTML(m)+'</div></div>';
+
+  h+=logCardHTML(m);
+  h+='</div>';
+  return h;
+}
+/* ---------- فلتر وبحث أوامر الماكينة ---------- */
+function orderStatus(o){
+  const t=totals(o,DB.entries),q=qtyOf(o);
+  if(t.prod>=q)return 'done';
+  if(t.stock>0&&daysBetween(lastActivity(o)||todayStr(),todayStr())>=IDLE_DAYS)return 'idle';
+  return t.prod>0?'run':'new';
+}
+const OST=[['all','الكل'],['run','🟢 جارية'],['new','⚪ لم تبدأ'],['idle','🕸️ راكدة'],['done','🏁 مكتملة']];
+function ordersFilterHTML(m){
+  const cnt={all:0,run:0,new:0,idle:0,done:0};
+  ordersOf(m).forEach(o=>{cnt.all++;cnt[orderStatus(o)]++});
+  return '<div class="ofil"><input type="text" id="of-q" autocomplete="off" placeholder="🔍 رقم الأمر أو الفئة" value="'+esc(OF.q)+'" oninput="ocFilter()"><div class="seg" id="of-st">'+
+    OST.map(x=>'<button type="button" data-st="'+x[0]+'" class="'+(OF.st===x[0]?'on':'')+'" onclick="OF.st=\''+x[0]+'\';ocFilter(true)">'+x[1]+' ('+cnt[x[0]]+')</button>').join('')+'</div></div>';
+}
+function ocFilter(chips){
+  const q=$('#of-q');if(q)OF.q=q.value;
+  const b=$('#oc-box');if(b&&typeof VIEW==='number')b.innerHTML=ordersListHTML(VIEW);
+  if(chips)document.querySelectorAll('#of-st button').forEach(x=>x.classList.toggle('on',x.dataset.st===OF.st));
+}
+function ordersListHTML(m){
+  const ce=canEdit(m),q=normDigits(OF.q).trim().toLowerCase();
+  const os=ordersOf(m).filter(o=>(OF.st==='all'||orderStatus(o)===OF.st)&&(!q||(o.number+' '+(o.denom||'')).toLowerCase().includes(q)));
+  if(!os.length)return '<div class="empty" style="grid-column:1/-1">'+(ordersOf(m).length?'لا توجد أوامر تطابق البحث':'لا توجد أوامر')+'</div>';
+  let h='';
   for(const o of os){
     const x=totals(o,DB.entries);
     h+='<div class="oc"><div class="oc-h"><b>'+esc(o.number)+'</b>'+(o.denom?'<span class="badge">'+esc(o.denom)+'</span>':'')+'</div>'+
@@ -1314,12 +1358,17 @@ function machineHTML(m){
       (ce?'<div class="oc-b"><button class="btn primary sm" onclick="pickOrder('+m+',\''+o.id+'\')">＋ إدخال</button><button class="btn light sm" onclick="orderModal('+m+',\''+o.id+'\')">تعديل</button>'+(isAdmin()?'<button class="btn danger sm" onclick="delOrder(\''+o.id+'\')">حذف</button>':'')+'</div>':'')+
     '</div>';
   }
-  if(!os.length)h+='<div class="empty" style="grid-column:1/-1">لا توجد أوامر</div>';
-  h+='</div></div>';
-
-  h+=logCardHTML(m);
-  h+='</div>';
   return h;
+}
+/* أول يوم يصبح فيه رصيد الأمر سالباً (بالترتيب الزمني، الرصيد يُقاس في نهاية كل يوم) */
+function firstNeg(o,list){
+  const es=list.filter(e=>e.order===o.id).sort(cmpDT);
+  let sg=o.og||0,sb=o.ob||0;
+  for(let i=0;i<es.length;i++){
+    sg+=(es[i].g||0)-(es[i].dg||0);sb+=(es[i].b||0)-(es[i].db||0);
+    if((i===es.length-1||es[i+1].date!==es[i].date)&&(sg<0||sb<0))return {date:es[i].date,sg,sb};
+  }
+  return null;
 }
 function afterMachineRender(m){
   const os=ordersOf(m);if(!os.length)return;
@@ -1389,6 +1438,8 @@ function saveEntry(m,force){
       const avg=sum(pv,e=>(e.g||0)+(e.b||0))/pv.length;
       if(g+b>avg*4)warns.push('إنتاج اليوم ('+fmt(g+b)+') أكبر بكثير من المتوسط المعتاد لهذا الأمر (≈ '+fmt(Math.round(avg))+') — تأكد من عدم وجود صفر زائد');
     }
+    const ngn=firstNeg(o,test);
+    if(ngn&&!firstNeg(o,DB.entries))warns.push('بهذه الحركة يصبح رصيد الأمر بالسالب بتاريخ '+fmtDate(ngn.date)+' (تسليم مسجّل قبل الإنتاج) — تأكد من التواريخ');
     if(warns.length){confirmBox(warns,()=>saveEntry(m,true),'متأكد، احفظ');return false}
   }
   DB.entries=test;o.modified=rec.ts;cloudEntry(rec);cloudOrderTouch(o);
@@ -1518,7 +1569,7 @@ function settingsHTML(){
    '<button class="btn light" onclick="pickFile(\'replace\')">♻️ استبدال البيانات بنسخة</button>'+
    '</div></div>';
 
-  h+=restoreHTML()+auditHTML();
+  h+=integrityCardHTML()+restoreHTML()+auditHTML();
   h+='<div class="card sec" style="border:1px solid #fecdd3"><h3 style="color:#be123c">منطقة الخطر</h3>'+
    '<div class="muted" style="margin-bottom:10px">يمسح كل الحركات المسجلة ويعيد الأرصدة الافتتاحية من ملف Excel الأصلي.</div>'+
    '<button class="btn danger" onclick="resetAll()">إعادة ضبط البيانات للوضع الأصلي</button></div>';
@@ -2352,6 +2403,105 @@ function gsearch(){
   const b=document.createElement('button');b.id='totop';b.textContent='↑';b.title='للأعلى';b.onclick=()=>scrollTo({top:0,behavior:'smooth'});document.body.appendChild(b);
   addEventListener('scroll',()=>b.classList.toggle('on',scrollY>400),{passive:true});
   addEventListener('keydown',e=>{const t=e.target&&e.target.tagName;if(e.key==='/'&&t!=='INPUT'&&t!=='TEXTAREA'&&t!=='SELECT'&&!document.querySelector('.overlay')){e.preventDefault();searchModal()}});
+})();
+
+/* ============== تطويرات الإصدار ٣ ============== */
+/* فحص سلامة البيانات (للمدير): يكتشف أخطاء منطقية قد تكون دخلت من إدخال يدوي أو استيراد */
+function runIntegrity(){
+  const out=[],today=todayStr(),OM={};
+  DB.orders.forEach(o=>OM[o.id]=o);
+  const ln=(lvl,txt)=>out.push({lvl,txt});
+  const seen=new Map();
+  for(const o of DB.orders){
+    const k=o.machine+'|'+o.number;
+    if(o.number!=='بدون رقم'&&seen.has(k))ln('md',MNAME(o.machine)+': رقم الأمر '+o.number+' مكرر');
+    seen.set(k,1);
+    const t=totals(o,DB.entries);
+    if(t.prod>qtyOf(o))ln('hi',MNAME(o.machine)+' · '+o.number+': المنتج ('+fmt(t.prod)+') أكبر من كمية الأمر ('+fmt(qtyOf(o))+')');
+    if(t.sg<0||t.sb<0)ln('hi',MNAME(o.machine)+' · '+o.number+': رصيد نهائي بالسالب (سليم '+fmt(t.sg)+' / معيب '+fmt(t.sb)+')');
+    else{const n=firstNeg(o,DB.entries);if(n)ln('md',MNAME(o.machine)+' · '+o.number+': رصيد سالب مؤقتاً بتاريخ '+fmtDate(n.date)+' ثم تعافى — راجع تواريخ التسليمات');}
+  }
+  const dup=new Map();
+  for(const e of DB.entries){
+    const o=OM[e.order];
+    if(!o){ln('hi','حركة بتاريخ '+fmtDate(e.date)+' مرتبطة بأمر غير موجود (يتيمة)');continue}
+    if(e.m!=null&&e.m!==o.machine)ln('hi',MNAME(o.machine)+' · '+o.number+': حركة '+fmtDate(e.date)+' مسجّلة على ماكينة مختلفة ('+MNAME(e.m)+')');
+    if(e.date>today)ln('md',MNAME(o.machine)+' · '+o.number+': حركة بتاريخ مستقبلي '+fmtDate(e.date));
+    const k=[e.order,e.date,e.g,e.b,e.dg,e.db].join('|');
+    if(dup.has(k))ln('md',MNAME(o.machine)+' · '+o.number+': حركتان متطابقتان بتاريخ '+fmtDate(e.date)+' (سليم '+fmt(e.g)+' / معيب '+fmt(e.b)+')');
+    dup.set(k,1);
+  }
+  return out;
+}
+function integrityCardHTML(){
+  if(!isAdmin())return '';
+  return '<div class="card sec"><h3>🩺 فحص سلامة البيانات</h3><div class="muted" style="margin-bottom:10px;line-height:1.9">يفحص الأوامر والحركات بحثاً عن تكرار أو أرصدة سالبة أو حركات يتيمة أو تواريخ مستقبلية أو تجاوز كمية الأمر. للقراءة فقط ولا يغيّر أي بيانات.</div><button class="btn light" onclick="integrityModal()">🔎 تشغيل الفحص الآن</button></div>';
+}
+function integrityModal(){
+  if(!isAdmin())return;
+  const r=runIntegrity(),hi=r.filter(x=>x.lvl==='hi').length;
+  openModal('<h3>🩺 نتيجة فحص السلامة</h3><div class="muted" style="margin-bottom:8px">'+DB.orders.length+' أمر · '+DB.entries.length+' حركة'+(r.length?' — '+r.length+' ملاحظة ('+hi+' مهمة)':'')+'</div>'+
+    (r.length?'<div class="alerts" style="max-height:55vh;overflow:auto">'+r.slice(0,150).map(x=>'<div class="al '+x.lvl+'"><span class="ic">'+(x.lvl==='hi'?'⛔':'⚠️')+'</span><span style="flex:1">'+esc(x.txt)+'</span></div>').join('')+(r.length>150?'<div class="muted">وغيرها '+(r.length-150)+'…</div>':'')+'</div>':'<div class="al lo"><span class="ic">✅</span><span>لا توجد مشاكل — البيانات سليمة.</span></div>')+
+    '<div class="actions"><button class="btn light" onclick="closeModal()">إغلاق</button></div>');
+}
+
+/* مقارنة فترات: آخر 7 أيام مقابل التي قبلها، وآخر 30 يوم مقابل التي قبلها */
+function periodSum(from,to){
+  const st=statsBy(from,to);let g=0,b=0,d=0;
+  MACHINES.forEach(m=>{g+=st[m].g;b+=st[m].b;d+=st[m].dg+st[m].db});
+  return {prod:g+b,b,def:g+b?b/(g+b)*100:0,del:d};
+}
+function dltHTML(cur,prev,lowGood,pts){
+  if(!prev)return '<span class="dlt eq">—</span>';
+  const diff=pts?cur-prev:(cur/prev-1)*100,r=Math.round(diff*10)/10;
+  if(Math.abs(r)<0.1)return '<span class="dlt eq">● ثابت</span>';
+  const good=lowGood?r<0:r>0;
+  return '<span class="dlt '+(good?'up':'dn')+'">'+(r>0?'▲ ':'▼ ')+Math.abs(r)+(pts?' نقطة':'%')+'</span>';
+}
+function periodsHTML(){
+  if(!DB.entries.length)return '';
+  const t=todayStr();
+  const mk=(title,n)=>{
+    const c=periodSum(addDays(t,-(n-1)),t),p=periodSum(addDays(t,-(2*n-1)),addDays(t,-n));
+    const it=(l,v,s,d)=>'<div class="it"><div class="l">'+l+'</div><div class="v">'+v+'</div><div class="s">'+s+' '+d+'</div></div>';
+    return '<div class="card"><div class="sec-title"><h3>'+title+'</h3><span class="muted">مقابل الفترة السابقة</span></div><div class="cmp">'+
+      it('🏭 الإنتاج',fmt(c.prod),'قبلها '+fmt(p.prod),dltHTML(c.prod,p.prod,false))+
+      it('⚠️ نسبة المعيب',c.def.toFixed(1)+'%','قبلها '+p.def.toFixed(1)+'%',dltHTML(c.def,p.def,true,true))+
+      it('🚚 التسليمات',fmt(c.del),'قبلها '+fmt(p.del),dltHTML(c.del,p.del,false))+
+    '</div></div>';
+  };
+  return '<div class="grid two sec">'+mk('📅 آخر 7 أيام',7)+mk('🗓️ آخر 30 يوم',30)+'</div>';
+}
+(function(){
+  const _d=dashHTML;
+  dashHTML=function(){const b=_d();return b.indexOf('class="kpi')<0?b:b+periodsHTML()};
+  /* شريط انقطاع الاتصال */
+  const _rh=renderHeader;
+  renderHeader=function(){
+    _rh();
+    let nb=document.getElementById('netbar');
+    const show=CLOUD&&SESSION&&!ONLINE;
+    if(show&&!nb){nb=document.createElement('div');nb.id='netbar';nb.className='netbar';nb.setAttribute('role','status');nb.textContent='🔴 لا يوجد اتصال بالسحابة — ما تدخله سيُحفظ ويُرسل تلقائياً عند عودة الاتصال، لا تغلق الصفحة.';document.body.insertBefore(nb,document.body.firstChild)}
+    else if(!show&&nb)nb.remove();
+  };
+  /* Enter ينقل للحقل التالي في نموذج الإدخال (مفيد للمشغّلين على الموبايل) */
+  const FLOW=['f-g','f-b','f-dg','f-db','f-note'];
+  document.addEventListener('keydown',e=>{
+    if(e.key!=='Enter'||e.isComposing)return;
+    const t=e.target,i=t&&t.id?FLOW.indexOf(t.id):-1;
+    if(i<0||i>=FLOW.length-1)return;
+    const n=document.getElementById(FLOW[i+1]);
+    if(n){e.preventDefault();n.focus();try{n.select()}catch(x){}}
+  });
+  /* حماية من إغلاق الصفحة وفي النموذج أرقام لم تُحفظ */
+  addEventListener('beforeunload',e=>{
+    if(!document.getElementById('entry-card'))return;
+    const dirty=['f-g','f-b','f-dg','f-db'].some(id=>{const x=document.getElementById(id);return x&&x.value.trim()!==''});
+    if(dirty){e.preventDefault();e.returnValue=''}
+  });
+  /* إتاحة: دور وحالة التبويبات */
+  const _rt=renderTabs;
+  renderTabs=function(){_rt();const t=document.getElementById('tabs');if(t){t.setAttribute('role','tablist');t.querySelectorAll('.tab').forEach(b=>{b.setAttribute('role','tab');b.setAttribute('aria-selected',b.classList.contains('on')?'true':'false')})}};
 })();
 
 /* ============== بدء التشغيل ============== */
